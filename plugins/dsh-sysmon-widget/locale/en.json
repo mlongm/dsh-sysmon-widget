@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "System monitor floating widget",
-    "description": "A native floating monitor for CPU/GPU temperature and usage plus memory. Hover any metric for a 60-second history graph. First launch offers temporary, permanent, or denied CPU sensor authorization.",
+    "description": "Native Windows floating monitor for CPU/GPU temperature and usage, memory, current-session token throughput, DeepSeek account balance, and running background tasks across all sessions. Hover for history, balance details, or per-task progress.",
     "detail": "docs/DETAIL.md"
   }
 }

@@ -1,38 +1,56 @@
-# dsh-sysmon-widget v2.0.1
+# dsh-sysmon-widget v2.1.0
 
-面向 DeepSeek Harness 的 Windows 原生系统监视器悬浮窗。本版把 DSH 插件包移动到标准的 `plugins/dsh-sysmon-widget` 子目录，方便插件市场识别 `dsh.bundle`；同时补充商店图标、截图清单与中文说明。
+本次更新把系统监视器从「系统硬件监控」扩展为同时显示 DSH 自身运行状态的八指标悬浮窗。原有五项监控保持不变，在主窗口后面新增 **Token/s、余额、DSH任务** 三项；新指标的数字和图标使用固定颜色，不做数值渐变。
 
-## 功能
+## 新增指标
 
-- 横向悬浮条：CPU 温度、CPU 占用率、内存占用率、显卡温度、显卡占用率。
-- 图标、数字、进度条和曲线使用连续的绿 → 琥珀 → 暗红渐变。
-- 鼠标悬停在任意指标上：最近 60 秒折线图、时间轴、刻度、当前 / 最低 / 平均 / 最高值。
-- 左键拖动位置；单击托盘图标或按 `Ctrl+Alt+M` 显示 / 隐藏；右键菜单可置顶、开机启动、更改授权和退出。
-- DSH 命令：`/sysmon show|hide|toggle|status|auth|quit`。
-- 插件自带原生程序、只读 CPU 传感器 helper 和 LibreHardwareMonitor 程序集，首次加载自动安装到 `%LOCALAPPDATA%\Programs\SystemMonitorWidget`。
+### Token/s：当前会话吞吐
 
-## CPU 温度授权
+- 读取 DSH 官方 `sessionProjections` 的 `sessionStats`，口径与 DSH 底栏一致：`decodeTokens ÷ decodeMs`。
+- 取当前活跃（最近产生事件）的会话数据，每秒刷新一次。
+- 主窗口显示固定金色 `#FBBF24`，例如 `257`；悬停显示最近 60 秒吞吐曲线、当前值、最低 / 平均 / 最高，曲线也为金色。
+- 与 DSH 底栏相同，这是会话累计解码平均速度，随完成的步骤更新，并非逐 token 脉冲；多个会话同时运行时跟随最近产生活动的会话。
 
-- **临时授权**：仅本次悬浮窗进程有效；需要一次 UAC，退出或重启后失效。
-- **永久授权**：首次一次 UAC，为当前用户注册按需计划任务；以后不弹 UAC，可在 `/sysmon auth` 中撤销。
-- **拒绝**：不加载传感器驱动，CPU 温度显示 `--`，其他四项照常。
+### 余额：DeepSeek 账户
 
-CPU 封装温度通过 LibreHardwareMonitor 0.9.3 的只读 CPU `Package` 传感器读取。提权 helper 随悬浮窗结束而退出；不联网、不写硬件。
+- 调用 DSH 官方 `deepseekAccount.getBalance` 读取当前登录账户的钱包；每 60 秒刷新一次。
+- 主窗口显示充值钱包余额，例如 `¥10.47`，数字固定青色 `#22D3EE`。
+- 悬停显示充值余额、正整数赠送余额、已登录状态和刷新说明。
+- 未登录、查询失败或无账户服务时显示 `--` 与对应说明，不会把失败显示为零余额。插件不读取、打印或保存凭据。
 
-## 安装
+### DSH任务：全部会话后台任务
+
+- 通过 DSH 官方会话与后台任务服务汇总全部活动会话的 `running` / `stopping` 任务，按任务 ID 去重。
+- 主窗口显示任务数，例如 `2`，数字固定紫色 `#A78BFA`。
+- 悬停列出每个进行中任务的标签与当前进度：优先任务的 `progress`，其次 `detail`，再回退到最近一行实际输出；未上报时显示「运行中 · 等待进度上报」。
+- 悬浮卡片随任务数量自动加高，最多显示 18 行，超出时提示剩余数量。仅读取状态，不停止或修改任务。
+
+## 原有功能保持不变
+
+- CPU 温度、CPU 占用率、内存占用率、显卡温度、显卡占用率五项继续使用绿 → 琥珀 → 暗红的连续渐变色阶。
+- CPU 封装温度继续需要用户三选一授权：临时授权 / 永久授权 / 拒绝；未授权显示 `--`，其他指标正常。
+- 悬停 CPU / GPU / 内存仍显示各自最近 60 秒曲线、刻度与最低 / 平均 / 最高。
+- 拖拽、托盘、`Ctrl+Alt+M`、右键菜单、`/sysmon` 命令、开机启动和自动停止 helper 均保留。
+
+## 权限与数据流
+
+- DSH Host 插件只读访问官方会话投影、后台任务列表和 DeepSeek 账户钱包服务。
+- 插件每秒把最新快照写入 `%LOCALAPPDATA%\Programs\SystemMonitorWidget\dsh-metrics.txt`，原生窗口每秒读取一次；插件卸载或停用会清理该桥接文件。
+- 系统监控与 CPU 温度 helper 的读取范围未扩大；只有余额查询会通过 DSH 官方账户服务联网，每 60 秒一次。
+
+## 安装 / 升级
 
 ```powershell
-dsh plugin --profile desktop add "https://github.com/mlongm/dsh-sysmon-widget/releases/download/v2.0.1/dsh-sysmon-widget-2.0.1.tgz"
+dsh plugin --profile desktop remove dsh-sysmon-widget
+dsh plugin --profile desktop add "https://github.com/mlongm/dsh-sysmon-widget/releases/download/v2.1.0/dsh-sysmon-widget-2.1.0.tgz"
 ```
 
-也可以下载 `dsh-sysmon-widget-2.0.1.tgz`，在 DSH 插件管理器中添加这个 tarball。
+也可以在 DSH 插件管理器中移除此插件后，再添加新的 `dsh-sysmon-widget-2.1.0.tgz`。插件首次加载会自动更新安装目录中的原生 `SystemMonitorWidget.exe`、只读 `SensorBridge.exe` 和 LibreHardwareMonitor 程序集。
 
 ## 校验
 
-`SHA256SUMS.txt` 给出发布 tarball 的 SHA-256：
-
 ```text
-26b671d262106ed73b3ec7a91ad143610190d190f597b68ca1f2e45492ee037a  dsh-sysmon-widget-2.0.1.tgz
+f2a49bb44cbdde9304eba90180910e2b8e55a2b5bf9d6e35291d757929642b1b  dsh-sysmon-widget-2.1.0.tgz
 ```
 
 ## 许可

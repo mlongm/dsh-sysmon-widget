@@ -1,8 +1,8 @@
 {
   "name": "dsh-sysmon-widget",
-  "version": "2.0.1",
+  "version": "2.1.0",
   "type": "module",
-  "description": "System monitor floating widget with CPU/GPU temperature and usage, memory, hover history charts, and three-way CPU sensor authorization.",
+  "description": "面向 DeepSeek Harness 的 Windows 原生系统监视器悬浮窗：显示 CPU 与显卡温度及占用率、内存占用率、当前会话 Token 吞吐量、DeepSeek 账户余额和全部会话的后台任务进度。",
   "license": "MIT",
   "author": "mlongm",
   "repository": {
@@ -19,6 +19,9 @@
     "system-monitor",
     "cpu-temperature",
     "gpu",
+    "token-throughput",
+    "deepseek-balance",
+    "background-jobs",
     "windows"
   ],
   "exports": {

@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, statSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,6 +8,7 @@ export const name = 'sysmon-widget';
 const packageDir = dirname(fileURLToPath(import.meta.url));
 const bundledDir = join(packageDir, 'bin');
 const bundledFiles = ['SystemMonitorWidget.exe', 'SensorBridge.exe', 'LibreHardwareMonitorLib.dll'];
+const pluginVersion = '2.1.0';
 
 function installDirectory() {
   const localAppData = process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local');
@@ -16,6 +17,230 @@ function installDirectory() {
 
 function defaultExecutable() {
   return join(installDirectory(), 'SystemMonitorWidget.exe');
+}
+
+function metricsFile() {
+  return join(installDirectory(), 'dsh-metrics.txt');
+}
+
+function cleanLine(value) {
+  return String(value ?? '').replace(/[\t\r\n]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
+}
+
+function formatMoney(amount, currency) {
+  const value = Number(amount);
+  if (!Number.isFinite(value)) return '';
+  const symbol = currency === 'CNY' ? '¥' : currency === 'USD' ? '$' : `${currency} `;
+  if (value < 0) return `-${symbol}${Math.abs(value).toFixed(2)}`;
+  return `${symbol}${value.toFixed(2)}`;
+}
+
+function formatWallets(wallets, positiveOnly = false) {
+  if (!Array.isArray(wallets)) return '';
+  return wallets
+    .filter((wallet) => wallet && typeof wallet.balance === 'string'
+      && (!positiveOnly || Number(wallet.balance) > 0))
+    .map((wallet) => formatMoney(wallet.balance, wallet.currency))
+    .filter(Boolean)
+    .join('  ');
+}
+
+function sessionLastEventTime(session) {
+  try {
+    if (Number(session?.seq) > 0) {
+      const event = session.eventAt(session.seq - 1);
+      if (typeof event?.time === 'number') return event.time;
+    }
+  } catch {
+    // A store whose log is still loading simply has no recent-activity timestamp yet.
+  }
+  return 0;
+}
+
+function jobOutputTail(jobs, job, caller) {
+  try {
+    const total = Number(job.output?.total ?? 0);
+    const earliest = Number(job.output?.earliest ?? 0);
+    if (!(total > earliest)) return '';
+    const read = jobs.readAt(job.id, Math.max(earliest, total - 4096), caller);
+    const chunks = Array.isArray(read?.chunks) ? read.chunks : [];
+    const text = chunks.map((chunk) => String(chunk?.text ?? '')).join('');
+    const plain = text
+      .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+      .replace(/\r/g, '\n');
+    const lines = plain.split('\n').map(cleanLine).filter(Boolean);
+    const last = lines[lines.length - 1] ?? '';
+    return last.length > 140 ? `…${last.slice(-140)}` : last;
+  } catch {
+    return '';
+  }
+}
+
+function startDshStatsPublisher(ctx) {
+  const target = metricsFile();
+  const temporary = `${target}.tmp`;
+  let disposed = false;
+  let lastBalanceAttempt = 0;
+  let balanceBusy = false;
+  let balance = { state: 'loading', wallets: [], bonusWallets: [], updatedAt: 0 };
+
+  async function refreshBalance() {
+    if (disposed || balanceBusy) return;
+    if (Date.now() - lastBalanceAttempt < 60_000) return;
+    lastBalanceAttempt = Date.now();
+    const account = typeof ctx.get === 'function' ? ctx.get('deepseekAccount') : undefined;
+    if (!account || typeof account.getBalance !== 'function') {
+      balance = { ...balance, state: 'unavailable', updatedAt: Date.now() };
+      return;
+    }
+    balanceBusy = true;
+    try {
+      const result = await account.getBalance({
+        version: pluginVersion,
+        locale: 'zh-CN',
+        timezoneOffsetSeconds: -new Date().getTimezoneOffset() * 60,
+      });
+      if (disposed) return;
+      if (result === null) {
+        balance = { state: 'signed-out', wallets: [], bonusWallets: [], updatedAt: Date.now() };
+      } else if (result?.status === 'ready') {
+        balance = {
+          state: 'ready',
+          wallets: Array.isArray(result.value) ? result.value : [],
+          bonusWallets: Array.isArray(result.bonusWallets) ? result.bonusWallets : [],
+          updatedAt: Date.now(),
+        };
+      } else {
+        balance = { ...balance, state: 'failed', updatedAt: Date.now() };
+      }
+    } catch {
+      if (!disposed) balance = { ...balance, state: 'failed', updatedAt: Date.now() };
+    } finally {
+      balanceBusy = false;
+    }
+  }
+
+  function collectSnapshot() {
+    const sessions = typeof ctx.get === 'function' ? ctx.get('sessions') : undefined;
+    const projections = typeof ctx.get === 'function' ? ctx.get('sessionProjections') : undefined;
+    const jobs = typeof ctx.get === 'function' ? ctx.get('jobs') : undefined;
+    const liveSessions = sessions && typeof sessions.list === 'function'
+      ? (() => { try { return sessions.list(); } catch { return []; } })()
+      : [];
+
+    let throughput = -1;
+    if (projections && typeof projections.getProjections === 'function' && liveSessions.length > 0) {
+      let current = null;
+      let newest = -1;
+      for (const session of liveSessions) {
+        const at = sessionLastEventTime(session);
+        if (current === null || at > newest) {
+          current = session;
+          newest = at;
+        }
+      }
+      if (current !== null) {
+        try {
+          const snapshot = projections.getProjections(current, ['sessionStats']);
+          const stats = snapshot?.values?.sessionStats;
+          if (stats && Number.isFinite(stats.decodeMs) && Number.isFinite(stats.decodeTokens)) {
+            throughput = stats.decodeMs > 0 ? stats.decodeTokens / (stats.decodeMs / 1000) : 0;
+          }
+        } catch {
+          throughput = -1;
+        }
+      }
+    }
+
+    let tasksState = 'unavailable';
+    const active = new Map();
+    if (jobs && typeof jobs.list === 'function') {
+      tasksState = 'ready';
+      const accept = (job, caller) => {
+        if (job && (job.status === 'running' || job.status === 'stopping')) active.set(job.id, { job, caller });
+      };
+      try {
+        for (const job of jobs.list()) accept(job, undefined);
+      } catch {
+        // An unavailable sub-registry still leaves owned jobs readable below.
+      }
+      for (const session of liveSessions) {
+        try {
+          for (const job of jobs.list(session.id)) accept(job, session.id);
+        } catch {
+          // One disposed session must not hide the other sessions' active jobs.
+        }
+      }
+    }
+    const items = [...active.values()]
+      .sort((a, b) => Number(a.job.startedAt ?? 0) - Number(b.job.startedAt ?? 0))
+      .map(({ job, caller }) => {
+        const progress = cleanLine(job.progress) || cleanLine(job.detail) || jobOutputTail(jobs, job, caller)
+          || (job.status === 'stopping' ? '正在停止…' : '运行中 · 等待进度上报');
+        return {
+          label: cleanLine(job.label) || cleanLine(job.kind) || 'DSH 任务',
+          status: job.status === 'stopping' ? 'stopping' : 'running',
+          progress,
+        };
+      });
+
+    return {
+      throughput,
+      tasksState,
+      tasksTotal: items.length,
+      items: items.slice(0, 32),
+      balance,
+    };
+  }
+
+  function publish() {
+    if (disposed) return;
+    try {
+      const snapshot = collectSnapshot();
+      const normal = formatWallets(snapshot.balance.wallets);
+      const bonus = formatWallets(snapshot.balance.bonusWallets, true);
+      const lines = [
+        'DSHM1',
+        `ts=${Date.now()}`,
+        `throughput=${Number.isFinite(snapshot.throughput) && snapshot.throughput >= 0
+          ? snapshot.throughput.toFixed(3)
+          : '-1'}`,
+        `balanceState=${snapshot.balance.state}`,
+        `balanceMain=${normal}`,
+        `balanceBonus=${bonus}`,
+        `balanceUpdated=${snapshot.balance.updatedAt}`,
+        `tasksState=${snapshot.tasksState}`,
+        `taskCount=${snapshot.tasksTotal}`,
+      ];
+      for (const item of snapshot.items) {
+        lines.push(`task=${item.label}\t${item.progress}\t${item.status}`);
+      }
+      mkdirSync(installDirectory(), { recursive: true });
+      writeFileSync(temporary, `${lines.join('\n')}\n`, 'utf8');
+      try {
+        renameSync(temporary, target);
+      } catch {
+        writeFileSync(target, `${lines.join('\n')}\n`, 'utf8');
+        try { unlinkSync(temporary); } catch { /* best effort */ }
+      }
+    } catch {
+      // The native widget keeps showing the remaining system metrics if a snapshot cannot be published.
+    }
+  }
+
+  const timer = setInterval(() => {
+    void refreshBalance();
+    publish();
+  }, 1000);
+  if (typeof timer.unref === 'function') timer.unref();
+  void refreshBalance();
+  publish();
+  return () => {
+    disposed = true;
+    clearInterval(timer);
+    try { unlinkSync(temporary); } catch { /* best effort */ }
+    try { unlinkSync(target); } catch { /* best effort */ }
+  };
 }
 
 function ensureBundledInstalled() {
@@ -141,6 +366,7 @@ export function apply(ctx, config = {}) {
       if (existsSync(executable)) runControl(executable, '--quit');
     };
   });
+  ctx.effect(() => startDshStatsPublisher(ctx));
 
   ctx.inject(['commands'], (commandCtx) => {
     const commands = typeof commandCtx.get === 'function' ? commandCtx.get('commands') : commandCtx.commands;
