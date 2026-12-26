@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "System monitor floating widget",
+    "description": "A native floating monitor for CPU/GPU temperature and usage plus memory. Hover any metric for a 60-second history graph. First launch offers temporary, permanent, or denied CPU sensor authorization.",
+    "detail": "docs/DETAIL.md"
+  }
+}

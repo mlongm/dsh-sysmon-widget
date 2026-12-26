@@ -1,0 +1,46 @@
+{
+  "name": "dsh-sysmon-widget",
+  "version": "2.0.0",
+  "type": "module",
+  "description": "System monitor floating widget with CPU/GPU temperature and usage, memory, hover history charts, and three-way CPU sensor authorization.",
+  "license": "MIT",
+  "author": "mlongm",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mlongm/dsh-sysmon-widget.git"
+  },
+  "homepage": "https://github.com/mlongm/dsh-sysmon-widget#readme",
+  "bugs": {
+    "url": "https://github.com/mlongm/dsh-sysmon-widget/issues"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "system-monitor",
+    "cpu-temperature",
+    "gpu",
+    "windows"
+  ],
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "bin",
+    "locale",
+    "docs",
+    "icon.svg",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

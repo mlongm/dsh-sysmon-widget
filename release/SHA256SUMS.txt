@@ -1,0 +1,1 @@
+4312f43d9c40d2b34d01e7392d2912309755b2eb5c319130c2ce8b6fb1dad33d  dsh-sysmon-widget-2.0.0.tgz
