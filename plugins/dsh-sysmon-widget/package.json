@@ -1,6 +1,6 @@
 {
   "name": "dsh-sysmon-widget",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "type": "module",
   "description": "System monitor floating widget with CPU/GPU temperature and usage, memory, hover history charts, and three-way CPU sensor authorization.",
   "license": "MIT",
@@ -34,6 +34,7 @@
     "locale",
     "docs",
     "icon.svg",
+    "screenshots.json",
     "README.md",
     "LICENSE",
     "THIRD_PARTY_NOTICES.md"

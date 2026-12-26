@@ -7,7 +7,7 @@
 在 DSH 插件管理器中添加安装 URL，或：
 
 ```powershell
-dsh plugin --profile desktop add "https://github.com/mlongm/dsh-sysmon-widget/releases/download/v2.0.0/dsh-sysmon-widget-2.0.0.tgz"
+dsh plugin --profile desktop add "https://github.com/mlongm/dsh-sysmon-widget/releases/download/v2.0.1/dsh-sysmon-widget-2.0.1.tgz"
 ```
 
 插件包自带 Windows 原生程序、只读 CPU 温度 helper 与 LibreHardwareMonitor 程序集（`bin/`）。首次加载时会复制到 `%LOCALAPPDATA%\Programs\SystemMonitorWidget`，随后启动悬浮窗。

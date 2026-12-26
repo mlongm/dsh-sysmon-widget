@@ -15,12 +15,12 @@
 
 ## DSH 插件
 
-插件包名：`dsh-sysmon-widget`，版本 **2.0.0**。
+插件包名：`dsh-sysmon-widget`，当前版本 **2.0.1**。
 
 从 GitHub Release 安装：
 
 ```powershell
-dsh plugin --profile desktop add "https://github.com/mlongm/dsh-sysmon-widget/releases/download/v2.0.0/dsh-sysmon-widget-2.0.0.tgz"
+dsh plugin --profile desktop add "https://github.com/mlongm/dsh-sysmon-widget/releases/download/v2.0.1/dsh-sysmon-widget-2.0.1.tgz"
 ```
 
 也可以在 DSH 的插件管理器中添加这个 tarball URL 或下载后的本地 tarball。插件首次加载时会把自带的 Windows 原生程序、传感器 helper 和 LibreHardwareMonitor 程序集安装到 `%LOCALAPPDATA%\Programs\SystemMonitorWidget`。
@@ -118,7 +118,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 - `SensorBridge.exe`
 - `LibreHardwareMonitorLib.dll`
 
-`build.ps1` 会编译原生悬浮窗与 C# helper，并复制 LibreHardwareMonitor 程序集到 `dist\`。发布用的 DSH 包放在 `dsh-plugin\`，其中 `bin\` 是插件自包含的这三个二进制文件。
+`build.ps1` 会编译原生悬浮窗与 C# helper，并复制 LibreHardwareMonitor 程序集到 `dist\`。发布用的 DSH 包放在 `plugins\dsh-sysmon-widget\`，其中 `bin\` 是插件自包含的这三个二进制文件。
 
 诊断自检（不需要界面，读取当前已有共享内存里的真实温度）：
 
@@ -136,7 +136,7 @@ system-monitor-widget/
 ├─ src/main.cpp                 原生悬浮窗：采样、绘制、GDI、托盘、授权 UI
 ├─ src/SensorBridge.cs          提权只读 CPU 温度 helper（.NET Framework 4.8）
 ├─ vendor/LibreHardwareMonitor/ 固定版本 LHM 0.9.3 与 MPL-2.0 许可
-├─ dsh-plugin/                  DSH bundle：index.js、cordis.patch.yml、locale、icon、docs
+├─ plugins/dsh-sysmon-widget/     DSH bundle：index.js、cordis.patch.yml、locale、icon、docs
 ├─ app.rc / app.manifest        原生资源
 ├─ assets/icon.ico              应用图标
 ├─ build.ps1                    一键构建
