@@ -1,56 +1,50 @@
-# dsh-sysmon-widget v2.1.0
+# dsh-sysmon-widget v2.2.0
 
-本次更新把系统监视器从「系统硬件监控」扩展为同时显示 DSH 自身运行状态的八指标悬浮窗。原有五项监控保持不变，在主窗口后面新增 **Token/s、余额、DSH任务** 三项；新指标的数字和图标使用固定颜色，不做数值渐变。
+本次更新修正了 Token/s 的显示口径，移除了 DSH 任务指标，并增强了 CPU 温度读取的稳定性。主窗口现在是 7 项指标。
 
-## 新增指标
+## Token/s 改为瞬时速度
 
-### Token/s：当前会话吞吐
+- v2.1.0 显示的是会话累计解码平均 `decodeTokens ÷ decodeMs`，所以长时间停留在近似值，看起来不够实时。
+- v2.2.0 改为监听 DSH 的 `agent/assistant-stream`：实时累计正文 `text-delta`、推理 `reasoning-delta` 与工具调用 `tool-call-delta` 的字符增量，按 DSH tokenMeter 同款 `4 字符 ≈ 1 Token` 启发式换算，再取最近 2 秒窗口的每秒输出量。
+- Host 每 0.5 秒发布一次；主窗口与最近 60 秒悬停曲线每秒刷新。该数值在生成时明显起伏，生成结束或停顿后回到 `0.0`，不再显示会话累计平均。
+- 固定金色 `#FBBF24`，数字不渐变；悬停仍显示最近 60 秒吞吐曲线、当前 / 最低 / 平均 / 最高。
+- 这是从实际流式增量得到的瞬时估算，不是模型计费的精确 Token 数；多个会话同时输出时跟随最近产生增量的会话。
 
-- 读取 DSH 官方 `sessionProjections` 的 `sessionStats`，口径与 DSH 底栏一致：`decodeTokens ÷ decodeMs`。
-- 取当前活跃（最近产生事件）的会话数据，每秒刷新一次。
-- 主窗口显示固定金色 `#FBBF24`，例如 `257`；悬停显示最近 60 秒吞吐曲线、当前值、最低 / 平均 / 最高，曲线也为金色。
-- 与 DSH 底栏相同，这是会话累计解码平均速度，随完成的步骤更新，并非逐 token 脉冲；多个会话同时运行时跟随最近产生活动的会话。
+## 移除 DSH 任务
 
-### 余额：DeepSeek 账户
+- 主窗口删除紫色的 DSH 任务图标，布局由 8 项收窄为 7 项。
+- 插件删除后台任务轮询、进度汇总与数据桥任务字段；不再访问 `sessions.list()`、`jobs.list()` 或读取任务输出。
+- 悬停窗口不再有任务列表，保持固定高度。
 
-- 调用 DSH 官方 `deepseekAccount.getBalance` 读取当前登录账户的钱包；每 60 秒刷新一次。
-- 主窗口显示充值钱包余额，例如 `¥10.47`，数字固定青色 `#22D3EE`。
-- 悬停显示充值余额、正整数赠送余额、已登录状态和刷新说明。
-- 未登录、查询失败或无账户服务时显示 `--` 与对应说明，不会把失败显示为零余额。插件不读取、打印或保存凭据。
+## CPU 温度稳定性
 
-### DSH任务：全部会话后台任务
+针对 CPU 温度有时有、有时显示 `--` 的问题，补充了三层容错：
 
-- 通过 DSH 官方会话与后台任务服务汇总全部活动会话的 `running` / `stopping` 任务，按任务 ID 去重。
-- 主窗口显示任务数，例如 `2`，数字固定紫色 `#A78BFA`。
-- 悬停列出每个进行中任务的标签与当前进度：优先任务的 `progress`，其次 `detail`，再回退到最近一行实际输出；未上报时显示「运行中 · 等待进度上报」。
-- 悬浮卡片随任务数量自动加高，最多显示 18 行，超出时提示剩余数量。仅读取状态，不停止或修改任务。
+- helper 的单次读取异常不再直接结束进程，而是重建 LibreHardwareMonitor CPU 传感器实例后继续采样；短暂读不到有效值时沿用最近一次有效温度最多 15 秒。
+- 原生窗口把共享内存新鲜度期限由 5 秒放宽到 10 秒；采样缺失时继续显示最近有效温度最多 45 秒，单个或连续几个采样空窗不再造成 `--` 闪烁。
+- 永久授权下窗口每 8 秒检查一次；持续无有效温度时通过现有按需计划任务自动重启 helper。helper 连续 30 秒无法读取时会主动退出，等待计划任务重新初始化。
 
-## 原有功能保持不变
+实测模拟 helper 被停止 6 秒期间，窗口继续显示上次有效温度；停止结束后计划任务自动拉起新的 helper，并恢复实时温度更新。未授权或主动拒绝仍按原设计显示 `--`，不会绕过授权。
 
-- CPU 温度、CPU 占用率、内存占用率、显卡温度、显卡占用率五项继续使用绿 → 琥珀 → 暗红的连续渐变色阶。
-- CPU 封装温度继续需要用户三选一授权：临时授权 / 永久授权 / 拒绝；未授权显示 `--`，其他指标正常。
-- 悬停 CPU / GPU / 内存仍显示各自最近 60 秒曲线、刻度与最低 / 平均 / 最高。
-- 拖拽、托盘、`Ctrl+Alt+M`、右键菜单、`/sysmon` 命令、开机启动和自动停止 helper 均保留。
+## 其他指标
 
-## 权限与数据流
-
-- DSH Host 插件只读访问官方会话投影、后台任务列表和 DeepSeek 账户钱包服务。
-- 插件每秒把最新快照写入 `%LOCALAPPDATA%\Programs\SystemMonitorWidget\dsh-metrics.txt`，原生窗口每秒读取一次；插件卸载或停用会清理该桥接文件。
-- 系统监控与 CPU 温度 helper 的读取范围未扩大；只有余额查询会通过 DSH 官方账户服务联网，每 60 秒一次。
+- CPU 温度、CPU 占用率、内存占用率、显卡温度、显卡占用率保持连续绿 → 琥珀 → 暗红渐变。
+- DeepSeek 账户充值余额保持固定青色 `#22D3EE`，每 60 秒刷新；悬停显示赠送余额与登录状态。
+- 拖拽、托盘、`Ctrl+Alt+M`、右键菜单、`/sysmon` 命令、开机启动与临时 / 永久 / 拒绝三选一授权保持不变。
 
 ## 安装 / 升级
 
 ```powershell
 dsh plugin --profile desktop remove dsh-sysmon-widget
-dsh plugin --profile desktop add "https://github.com/mlongm/dsh-sysmon-widget/releases/download/v2.1.0/dsh-sysmon-widget-2.1.0.tgz"
+dsh plugin --profile desktop add "https://github.com/mlongm/dsh-sysmon-widget/releases/download/v2.2.0/dsh-sysmon-widget-2.2.0.tgz"
 ```
 
-也可以在 DSH 插件管理器中移除此插件后，再添加新的 `dsh-sysmon-widget-2.1.0.tgz`。插件首次加载会自动更新安装目录中的原生 `SystemMonitorWidget.exe`、只读 `SensorBridge.exe` 和 LibreHardwareMonitor 程序集。
+也可以在 DSH 插件管理器中移除此插件后，再添加新的 `dsh-sysmon-widget-2.2.0.tgz`。插件首次加载会自动更新安装目录中的原生窗口、只读 helper 与 LibreHardwareMonitor 程序集。
 
 ## 校验
 
 ```text
-f2a49bb44cbdde9304eba90180910e2b8e55a2b5bf9d6e35291d757929642b1b  dsh-sysmon-widget-2.1.0.tgz
+2f0d8cb44aefac3118afc0f74428954e595e32f53c8645d40320d38b1d2a837d  dsh-sysmon-widget-2.2.0.tgz
 ```
 
 ## 许可

@@ -8,7 +8,7 @@ export const name = 'sysmon-widget';
 const packageDir = dirname(fileURLToPath(import.meta.url));
 const bundledDir = join(packageDir, 'bin');
 const bundledFiles = ['SystemMonitorWidget.exe', 'SensorBridge.exe', 'LibreHardwareMonitorLib.dll'];
-const pluginVersion = '2.1.0';
+const pluginVersion = '2.2.0';
 
 function installDirectory() {
   const localAppData = process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local');
@@ -21,10 +21,6 @@ function defaultExecutable() {
 
 function metricsFile() {
   return join(installDirectory(), 'dsh-metrics.txt');
-}
-
-function cleanLine(value) {
-  return String(value ?? '').replace(/[\t\r\n]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
 }
 
 function formatMoney(amount, currency) {
@@ -45,44 +41,72 @@ function formatWallets(wallets, positiveOnly = false) {
     .join('  ');
 }
 
-function sessionLastEventTime(session) {
-  try {
-    if (Number(session?.seq) > 0) {
-      const event = session.eventAt(session.seq - 1);
-      if (typeof event?.time === 'number') return event.time;
-    }
-  } catch {
-    // A store whose log is still loading simply has no recent-activity timestamp yet.
-  }
-  return 0;
-}
-
-function jobOutputTail(jobs, job, caller) {
-  try {
-    const total = Number(job.output?.total ?? 0);
-    const earliest = Number(job.output?.earliest ?? 0);
-    if (!(total > earliest)) return '';
-    const read = jobs.readAt(job.id, Math.max(earliest, total - 4096), caller);
-    const chunks = Array.isArray(read?.chunks) ? read.chunks : [];
-    const text = chunks.map((chunk) => String(chunk?.text ?? '')).join('');
-    const plain = text
-      .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
-      .replace(/\r/g, '\n');
-    const lines = plain.split('\n').map(cleanLine).filter(Boolean);
-    const last = lines[lines.length - 1] ?? '';
-    return last.length > 140 ? `…${last.slice(-140)}` : last;
-  } catch {
-    return '';
-  }
-}
-
 function startDshStatsPublisher(ctx) {
   const target = metricsFile();
   const temporary = `${target}.tmp`;
+  const tokenWindowMs = 2000;
   let disposed = false;
   let lastBalanceAttempt = 0;
   let balanceBusy = false;
   let balance = { state: 'loading', wallets: [], bonusWallets: [], updatedAt: 0 };
+  const streams = new Map();
+
+  function onAssistantStream(payload) {
+    const agent = payload && payload.agent;
+    const frame = payload && payload.frame;
+    const id = agent && (agent.id ?? (agent.session && agent.session.id));
+    if (id === undefined || id === null || !frame) return;
+    if (frame.type === 'start') {
+      streams.set(id, { attemptId: frame.attemptId, tokens: 0, points: [], active: true, lastAt: Number.isFinite(frame.time) ? frame.time : Date.now() });
+      return;
+    }
+    let state = streams.get(id);
+    if (frame.type === 'end') {
+      if (state && state.attemptId === frame.attemptId) state.active = false;
+      return;
+    }
+    if (frame.type !== 'chunk') return;
+    if (!state || state.attemptId !== frame.attemptId) {
+      state = { attemptId: frame.attemptId, tokens: 0, points: [], active: true, lastAt: 0 };
+      streams.set(id, state);
+    }
+    const chunk = frame.chunk;
+    if (!chunk) return;
+    let chars = 0;
+    if (chunk.type === 'text-delta' || chunk.type === 'reasoning-delta') {
+      chars = typeof chunk.text === 'string' ? chunk.text.length : 0;
+    } else if (chunk.type === 'tool-call-delta') {
+      chars = (typeof chunk.argumentsDelta === 'string' ? chunk.argumentsDelta.length : 0)
+        + (typeof chunk.name === 'string' ? chunk.name.length : 0);
+    }
+    if (chars <= 0) return;
+    const now = Number.isFinite(frame.time) ? frame.time : Date.now();
+    state.tokens += chars / 4;
+    state.points.push({ t: now, tokens: state.tokens });
+    state.lastAt = now;
+    state.active = true;
+    while (state.points.length > 2 && now - state.points[0].t > tokenWindowMs * 2) state.points.shift();
+  }
+
+  const offStream = typeof ctx.on === 'function' ? ctx.on('agent/assistant-stream', onAssistantStream) : null;
+
+  function instantTokensPerSecond(now) {
+    let chosen = null;
+    for (const state of streams.values()) {
+      if (!state.active || state.points.length < 2) continue;
+      if (chosen === null || state.lastAt > chosen.lastAt) chosen = state;
+    }
+    if (chosen === null) return 0;
+    const cutoff = now - tokenWindowMs;
+    while (chosen.points.length > 1 && chosen.points[1].t <= cutoff) chosen.points.shift();
+    if (chosen.points.length < 2) return 0;
+    const first = chosen.points[0];
+    const last = chosen.points[chosen.points.length - 1];
+    const elapsedMs = Math.max(now - first.t, last.t - first.t, 1);
+    const tokens = last.tokens - first.tokens;
+    if (!Number.isFinite(tokens) || tokens <= 0) return 0;
+    return tokens * 1000 / elapsedMs;
+  }
 
   async function refreshBalance() {
     if (disposed || balanceBusy) return;
@@ -120,101 +144,22 @@ function startDshStatsPublisher(ctx) {
     }
   }
 
-  function collectSnapshot() {
-    const sessions = typeof ctx.get === 'function' ? ctx.get('sessions') : undefined;
-    const projections = typeof ctx.get === 'function' ? ctx.get('sessionProjections') : undefined;
-    const jobs = typeof ctx.get === 'function' ? ctx.get('jobs') : undefined;
-    const liveSessions = sessions && typeof sessions.list === 'function'
-      ? (() => { try { return sessions.list(); } catch { return []; } })()
-      : [];
-
-    let throughput = -1;
-    if (projections && typeof projections.getProjections === 'function' && liveSessions.length > 0) {
-      let current = null;
-      let newest = -1;
-      for (const session of liveSessions) {
-        const at = sessionLastEventTime(session);
-        if (current === null || at > newest) {
-          current = session;
-          newest = at;
-        }
-      }
-      if (current !== null) {
-        try {
-          const snapshot = projections.getProjections(current, ['sessionStats']);
-          const stats = snapshot?.values?.sessionStats;
-          if (stats && Number.isFinite(stats.decodeMs) && Number.isFinite(stats.decodeTokens)) {
-            throughput = stats.decodeMs > 0 ? stats.decodeTokens / (stats.decodeMs / 1000) : 0;
-          }
-        } catch {
-          throughput = -1;
-        }
-      }
-    }
-
-    let tasksState = 'unavailable';
-    const active = new Map();
-    if (jobs && typeof jobs.list === 'function') {
-      tasksState = 'ready';
-      const accept = (job, caller) => {
-        if (job && (job.status === 'running' || job.status === 'stopping')) active.set(job.id, { job, caller });
-      };
-      try {
-        for (const job of jobs.list()) accept(job, undefined);
-      } catch {
-        // An unavailable sub-registry still leaves owned jobs readable below.
-      }
-      for (const session of liveSessions) {
-        try {
-          for (const job of jobs.list(session.id)) accept(job, session.id);
-        } catch {
-          // One disposed session must not hide the other sessions' active jobs.
-        }
-      }
-    }
-    const items = [...active.values()]
-      .sort((a, b) => Number(a.job.startedAt ?? 0) - Number(b.job.startedAt ?? 0))
-      .map(({ job, caller }) => {
-        const progress = cleanLine(job.progress) || cleanLine(job.detail) || jobOutputTail(jobs, job, caller)
-          || (job.status === 'stopping' ? '正在停止…' : '运行中 · 等待进度上报');
-        return {
-          label: cleanLine(job.label) || cleanLine(job.kind) || 'DSH 任务',
-          status: job.status === 'stopping' ? 'stopping' : 'running',
-          progress,
-        };
-      });
-
-    return {
-      throughput,
-      tasksState,
-      tasksTotal: items.length,
-      items: items.slice(0, 32),
-      balance,
-    };
-  }
-
   function publish() {
     if (disposed) return;
     try {
-      const snapshot = collectSnapshot();
-      const normal = formatWallets(snapshot.balance.wallets);
-      const bonus = formatWallets(snapshot.balance.bonusWallets, true);
+      const now = Date.now();
+      const throughput = instantTokensPerSecond(now);
+      const normal = formatWallets(balance.wallets);
+      const bonus = formatWallets(balance.bonusWallets, true);
       const lines = [
-        'DSHM1',
-        `ts=${Date.now()}`,
-        `throughput=${Number.isFinite(snapshot.throughput) && snapshot.throughput >= 0
-          ? snapshot.throughput.toFixed(3)
-          : '-1'}`,
-        `balanceState=${snapshot.balance.state}`,
+        'DSHM2',
+        `ts=${now}`,
+        `throughput=${Number.isFinite(throughput) && throughput >= 0 ? throughput.toFixed(3) : '-1'}`,
+        `balanceState=${balance.state}`,
         `balanceMain=${normal}`,
         `balanceBonus=${bonus}`,
-        `balanceUpdated=${snapshot.balance.updatedAt}`,
-        `tasksState=${snapshot.tasksState}`,
-        `taskCount=${snapshot.tasksTotal}`,
+        `balanceUpdated=${balance.updatedAt}`,
       ];
-      for (const item of snapshot.items) {
-        lines.push(`task=${item.label}\t${item.progress}\t${item.status}`);
-      }
       mkdirSync(installDirectory(), { recursive: true });
       writeFileSync(temporary, `${lines.join('\n')}\n`, 'utf8');
       try {
@@ -231,18 +176,19 @@ function startDshStatsPublisher(ctx) {
   const timer = setInterval(() => {
     void refreshBalance();
     publish();
-  }, 1000);
+  }, 500);
   if (typeof timer.unref === 'function') timer.unref();
   void refreshBalance();
   publish();
   return () => {
     disposed = true;
     clearInterval(timer);
+    if (typeof offStream === 'function') offStream();
+    else if (offStream && typeof offStream.dispose === 'function') offStream.dispose();
     try { unlinkSync(temporary); } catch { /* best effort */ }
     try { unlinkSync(target); } catch { /* best effort */ }
   };
 }
-
 function ensureBundledInstalled() {
   const targetDir = installDirectory();
   mkdirSync(targetDir, { recursive: true });

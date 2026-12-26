@@ -52,15 +52,14 @@ const UINT kAuthFromCommand = WM_APP + 8;
 const UINT_PTR kSampleTimer = 1;
 const int kHotkeyId = 1;
 
-const int kMetricCount = 8;
-const int kBaseWidth = 832;
+const int kMetricCount = 7;
+const int kBaseWidth = 728;
 const int kBaseHoverWidth = 480;
 const int kBaseHeight = 72;
 const int kBaseHoverHeight = 238;
 const int kBaseAuthWidth = 560;
 const int kBaseAuthHeight = 380;
 const int kHistorySamples = 60;
-const int kMaxTaskRows = 18;
 const int kHotkeyModifiers = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
 const UINT kHotkeyVk = 'M';
 
@@ -80,7 +79,6 @@ enum MetricId {
   kGpuUse = 4,
   kTokenSpeed = 5,
   kBalance = 6,
-  kTaskCount = 7,
 };
 
 enum AuthMode {
@@ -102,7 +100,6 @@ const wchar_t* kMetricLabels[] = {
     L"显卡占用",
     L"Token/s",
     L"余额",
-    L"DSH任务",
 };
 
 const COLORREF kColorBg = RGB(15, 23, 42);
@@ -119,13 +116,6 @@ const COLORREF kGradientAmber = RGB(234, 179, 8);
 const COLORREF kGradientDarkRed = RGB(127, 29, 29);
 const COLORREF kDshGold = RGB(251, 191, 36);
 const COLORREF kDshCyan = RGB(34, 211, 238);
-const COLORREF kDshPurple = RGB(167, 139, 250);
-
-struct DshTask {
-  std::wstring label;
-  std::wstring progress;
-  bool stopping = false;
-};
 
 struct DshMetrics {
   bool available = false;
@@ -134,9 +124,6 @@ struct DshMetrics {
   std::wstring balanceMain;
   std::wstring balanceBonus;
   uint64_t balanceUpdated = 0;
-  std::wstring tasksState = L"unavailable";
-  int taskCount = 0;
-  std::vector<DshTask> tasks;
 };
 
 struct SensorSharedMemory {
@@ -196,6 +183,9 @@ struct AppState {
   bool trayAdded = false;
   DWORD trayError = 0;
   int authMode = kAuthNone;
+  double lastGoodCpuTemp = -1.0;
+  uint64_t lastGoodCpuTempAt = 0;
+  uint64_t lastSensorRestartAttempt = 0;
   bool forceAuthPrompt = false;
   bool authPromptActive = false;
   HWND authDialog = nullptr;
@@ -819,9 +809,11 @@ bool ReadSensorBridge(Metrics& metrics) {
   CloseHandle(mapping);
   if (data.magic != kSensorMagic || data.version != kSensorVersion) return false;
   const uint64_t now = NowUnixMs();
-  if (now < data.timeMs || now - data.timeMs > 5000ULL) return false;
+  if (now < data.timeMs || now - data.timeMs > 10000ULL) return false;
   if (data.status == 0 && std::isfinite(data.tempC) && data.tempC >= 0.0 && data.tempC <= 150.0) {
     metrics.cpuTemp = data.tempC;
+    g.lastGoodCpuTemp = data.tempC;
+    g.lastGoodCpuTempAt = now;
     return true;
   }
   return false;
@@ -878,7 +870,7 @@ bool ReadDshMetrics(DshMetrics& target) {
     const std::wstring line = TrimRight(Utf8OrAcpToWide(bytes.substr(cursor, end - cursor).c_str()));
     cursor = end + 1;
     if (!magic) {
-      if (line != L"DSHM1") return false;
+      if (line != L"DSHM2") return false;
       magic = true;
       continue;
     }
@@ -899,21 +891,6 @@ bool ReadDshMetrics(DshMetrics& target) {
       parsed.balanceBonus = value;
     } else if (key == L"balanceUpdated") {
       parsed.balanceUpdated = static_cast<uint64_t>(std::wcstoull(value.c_str(), nullptr, 10));
-    } else if (key == L"tasksState") {
-      parsed.tasksState = value;
-    } else if (key == L"taskCount") {
-      parsed.taskCount = static_cast<int>(std::max<long>(0L, std::wcstol(value.c_str(), nullptr, 10)));
-    } else if (key == L"task") {
-      const size_t firstTab = value.find(L'\t');
-      const size_t secondTab = firstTab == std::wstring::npos ? std::wstring::npos : value.find(L'\t', firstTab + 1);
-      DshTask task;
-      task.label = firstTab == std::wstring::npos ? value : value.substr(0, firstTab);
-      if (firstTab != std::wstring::npos) {
-        task.progress = secondTab == std::wstring::npos ? value.substr(firstTab + 1)
-                                                         : value.substr(firstTab + 1, secondTab - firstTab - 1);
-      }
-      task.stopping = secondTab != std::wstring::npos && value.substr(secondTab + 1) == L"stopping";
-      if (!task.label.empty() || !task.progress.empty()) parsed.tasks.push_back(task);
     }
   }
   if (!magic || timestamp == 0) return false;
@@ -997,7 +974,7 @@ bool StartScheduledSensor() {
 void AppendHistory() {
   const double values[kMetricCount] = {
       g.metrics.cpuTemp, g.metrics.cpuUsage, g.metrics.memUsage, g.metrics.gpuTemp,
-      g.metrics.gpuUsage, g.dsh.available ? g.dsh.throughput : -1.0, -1.0, -1.0};
+      g.metrics.gpuUsage, g.dsh.available ? g.dsh.throughput : -1.0, -1.0};
   for (int metric = 0; metric < kMetricCount; ++metric) {
     for (int i = kHistorySamples - 1; i > 0; --i) {
       g.history[metric][i] = g.history[metric][i - 1];
@@ -1013,7 +990,25 @@ void RefreshMetrics() {
   if (cpuUsage >= 0.0) m.cpuUsage = cpuUsage;
   m.cpuTempAuthorized = g.authMode == kAuthTemporary || g.authMode == kAuthPermanent;
   m.cpuTemp = -1.0;
-  if (m.cpuTempAuthorized) ReadSensorBridge(m);
+  const uint64_t now = NowUnixMs();
+  if (m.cpuTempAuthorized) {
+    if (!ReadSensorBridge(m)) {
+      if (g.lastGoodCpuTemp >= 0.0 && g.lastGoodCpuTempAt > 0 && now >= g.lastGoodCpuTempAt &&
+          now - g.lastGoodCpuTempAt <= 45000ULL) {
+        m.cpuTemp = g.lastGoodCpuTemp;
+      } else {
+        g.lastGoodCpuTemp = -1.0;
+      }
+      if (g.authMode == kAuthPermanent && g.lastSensorRestartAttempt > 0 && now >= g.lastSensorRestartAttempt &&
+          now - g.lastSensorRestartAttempt >= 8000ULL) {
+        g.lastSensorRestartAttempt = now;
+        StartScheduledSensor();
+      }
+    }
+  } else {
+    g.lastGoodCpuTemp = -1.0;
+    g.lastGoodCpuTempAt = 0;
+  }
   ReadMemory(m);
   g_nvml.Sample(m);
   ReadDshMetrics(g.dsh);
@@ -1059,7 +1054,6 @@ double MetricPercent(MetricId id, double value) {
       return std::max(0.0, std::min(100.0, value));
     case kTokenSpeed:
     case kBalance:
-    case kTaskCount:
       return -1.0;
   }
   return -1.0;
@@ -1081,8 +1075,6 @@ double MetricValue(MetricId id) {
       return g.dsh.available ? g.dsh.throughput : -1.0;
     case kBalance:
       return g.dsh.available && g.dsh.balanceState == L"ready" && !g.dsh.balanceMain.empty() ? 0.0 : -1.0;
-    case kTaskCount:
-      return g.dsh.available && g.dsh.tasksState == L"ready" ? static_cast<double>(g.dsh.taskCount) : -1.0;
   }
   return -1.0;
 }
@@ -1090,7 +1082,6 @@ double MetricValue(MetricId id) {
 COLORREF MetricColor(MetricId id, double value) {
   if (id == kTokenSpeed) return std::isfinite(value) && value >= 0.0 ? kDshGold : kColorGray;
   if (id == kBalance) return value >= 0.0 ? kDshCyan : kColorGray;
-  if (id == kTaskCount) return value >= 0.0 ? kDshPurple : kColorGray;
   const double percent = MetricPercent(id, value);
   return percent < 0.0 ? kColorGray : PercentColor(percent);
 }
@@ -1098,7 +1089,6 @@ COLORREF MetricColor(MetricId id, double value) {
 COLORREF ReadableMetricColor(MetricId id, double value) {
   if (id == kTokenSpeed) return std::isfinite(value) && value >= 0.0 ? kDshGold : kColorGray;
   if (id == kBalance) return value >= 0.0 ? kDshCyan : kColorGray;
-  if (id == kTaskCount) return value >= 0.0 ? kDshPurple : kColorGray;
   const double percent = MetricPercent(id, value);
   return percent < 0.0 ? kColorGray : LightenColor(PercentColor(percent), 0.26);
 }
@@ -1211,14 +1201,6 @@ void DrawBalanceWalletIcon(HDC dc, int x, int y, COLORREF color) {
   FillRectSolid(dc, x + S(10), y + S(7), x + S(14), y + S(11), color);
 }
 
-void DrawTaskListIcon(HDC dc, int x, int y, COLORREF color) {
-  for (int row = 0; row < 3; ++row) {
-    const int top = y + S(2 + row * 4);
-    FillRectSolid(dc, x + S(1), top, x + S(4), top + S(3), color);
-    FillRectSolid(dc, x + S(6), top, x + S(15), top + S(2), color);
-  }
-}
-
 void DrawMetricIcon(HDC dc, MetricId id, int x, int y, COLORREF color) {
   switch (id) {
     case kCpuTemp:
@@ -1239,9 +1221,6 @@ void DrawMetricIcon(HDC dc, MetricId id, int x, int y, COLORREF color) {
       break;
     case kBalance:
       DrawBalanceWalletIcon(dc, x, y, color);
-      break;
-    case kTaskCount:
-      DrawTaskListIcon(dc, x, y, color);
       break;
   }
 }
@@ -1285,8 +1264,6 @@ void DrawMainContent(HDC dc, int width, int height) {
       valueText = FormatTokenSpeed(value);
     } else if (id == kBalance) {
       valueText = value >= 0.0 && !g.dsh.balanceMain.empty() ? g.dsh.balanceMain : L"--";
-    } else if (id == kTaskCount) {
-      valueText = value >= 0.0 ? std::to_wstring(g.dsh.taskCount) : L"--";
     } else {
       valueText = FormatPct(value);
     }
@@ -1325,11 +1302,9 @@ std::wstring MetricTitle(MetricId id) {
     case kGpuUse:
       return L"显卡占用率";
     case kTokenSpeed:
-      return L"当前会话 Token 吞吐量 · tok/s";
+      return L"瞬时 Token 速度 · tok/s";
     case kBalance:
       return L"DeepSeek 账户余额";
-    case kTaskCount:
-      return L"DSH 后台任务";
   }
   return L"";
 }
@@ -1429,65 +1404,6 @@ void DrawBalanceHoverContent(HDC dc, int width, int height, int left, int right)
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
-void DrawTaskHoverContent(HDC dc, int width, int height, int left, int right) {
-  (void)width;
-  DrawTextBlock(dc, L"DSH 后台任务 · 全部会话", left, S(8), right - left - S(130), S(22), g.titleFont, kColorText,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-  const std::wstring countText = g.dsh.available && g.dsh.tasksState == L"ready"
-                                     ? L"进行中 " + std::to_wstring(g.dsh.taskCount) + L" 个"
-                                     : L"--";
-  DrawTextBlock(dc, countText, right - S(126), S(8), S(126), S(22), g.smallFont, kDshPurple,
-                DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-
-  if (!g.dsh.available || g.dsh.tasksState != L"ready") {
-    DrawTextBlock(dc, L"等待 DSH 任务数据…", left, S(44), right - left, height - S(60), g.bodyFont, kColorMuted,
-                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    return;
-  }
-  if (g.dsh.taskCount <= 0) {
-    DrawTextBlock(dc, L"当前没有正在执行的后台任务", left, S(44), right - left, height - S(60), g.bodyFont,
-                  kColorMuted, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    return;
-  }
-
-  const int rowHeight = S(24);
-  int y = S(42);
-  const int shown = std::min(static_cast<int>(g.dsh.tasks.size()), kMaxTaskRows);
-  for (int i = 0; i < shown; ++i) {
-    const DshTask& task = g.dsh.tasks[static_cast<size_t>(i)];
-    const COLORREF bullet = task.stopping ? kDshGold : kDshPurple;
-    HBRUSH dotBrush = CreateSolidBrush(bullet);
-    HGDIOBJ oldBrush = SelectObject(dc, dotBrush);
-    HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
-    Ellipse(dc, left, y + S(8), left + S(7), y + S(15));
-    SelectObject(dc, oldPen);
-    SelectObject(dc, oldBrush);
-    DeleteObject(dotBrush);
-    DrawTextBlock(dc, task.label, left + S(13), y, S(166), rowHeight, g.bodyFont, kColorText,
-                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    DrawTextBlock(dc, task.progress, left + S(184), y, right - left - S(184), rowHeight, g.bodyFont,
-                  task.stopping ? kDshGold : kColorLabel,
-                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    y += rowHeight;
-  }
-  const int remaining = std::max(0, g.dsh.taskCount - shown);
-  if (remaining > 0) {
-    DrawTextBlock(dc, L"另有 " + std::to_wstring(remaining) + L" 个任务未显示", left, y, right - left, rowHeight,
-                  g.smallFont, kColorMuted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-  }
-}
-
-int HoverHeightForMetric(int metric) {
-  if (metric == kTaskCount && g.dsh.available && g.dsh.tasksState == L"ready" && g.dsh.taskCount > 0) {
-    const int shown = std::min(static_cast<int>(g.dsh.tasks.size()), kMaxTaskRows);
-    const int rows = shown + (g.dsh.taskCount > shown ? 1 : 0);
-    const int wanted = S(58) + rows * S(24);
-    return std::max(S(150), std::min(S(620), wanted));
-  }
-  if (metric == kTaskCount) return S(150);
-  return S(kBaseHoverHeight);
-}
-
 void DrawHoverContent(HDC dc, int width, int height) {
   FillRectSolid(dc, 0, 0, width, height, kColorHoverBg);
   const int radius = S(18);
@@ -1504,10 +1420,6 @@ void DrawHoverContent(HDC dc, int width, int height) {
   const int right = width - S(16);
   if (id == kBalance) {
     DrawBalanceHoverContent(dc, width, height, left, right);
-    return;
-  }
-  if (id == kTaskCount) {
-    DrawTaskHoverContent(dc, width, height, left, right);
     return;
   }
   const double current = MetricValue(id);
@@ -1656,7 +1568,7 @@ void PositionHover() {
   RECT rect = {};
   GetWindowRect(g.window, &rect);
   const int width = S(kBaseHoverWidth);
-  const int height = HoverHeightForMetric(g.hoverMetric);
+  const int height = S(kBaseHoverHeight);
   const int cellWidth = S(104);
   const int hovered = std::max(0, std::min(kMetricCount - 1, g.hoverMetric));
   int x = rect.left + cellWidth * hovered + cellWidth / 2 - width / 2;
@@ -1741,6 +1653,9 @@ void ApplyAuthorizationChoice(int choice) {
   }
   g.forceAuthPrompt = false;
   g.historyCount = 0;
+  g.lastGoodCpuTemp = -1.0;
+  g.lastGoodCpuTempAt = 0;
+  g.lastSensorRestartAttempt = NowUnixMs();
   RefreshMetrics();
   InvalidateRect(g.window, nullptr, FALSE);
   if (g.hoverVisible) InvalidateRect(g.hover, nullptr, FALSE);
@@ -2104,10 +2019,7 @@ LRESULT CALLBACK MainWndProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         if (IsWindowVisible(window)) {
           RefreshMetrics();
           InvalidateRect(window, nullptr, FALSE);
-          if (g.hoverVisible) {
-            if (g.hoverMetric == kTaskCount) PositionHover();
-            InvalidateRect(g.hover, nullptr, FALSE);
-          }
+          if (g.hoverVisible) InvalidateRect(g.hover, nullptr, FALSE);
         }
         return 0;
       }
@@ -2445,6 +2357,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
   if (g.hover != nullptr) ApplyRoundedRegion(g.hover, hoverWidth, hoverHeight, S(18));
 
   RegisterHotKey(g.window, kHotkeyId, kHotkeyModifiers, kHotkeyVk);
+  g.lastSensorRestartAttempt = NowUnixMs();
   SetTimer(g.window, kSampleTimer, 1000, nullptr);
   ShowWidget();
   AddTrayIcon();

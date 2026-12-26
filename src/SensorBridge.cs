@@ -41,25 +41,18 @@ internal static class SensorBridge
         }
         catch { }
 
-        Computer computer = new Computer();
+        Computer computer = null;
         try
         {
-            computer.IsCpuEnabled = true;
-            computer.IsMotherboardEnabled = false;
-            computer.IsControllerEnabled = false;
-            computer.IsGpuEnabled = false;
-            computer.IsMemoryEnabled = false;
-            computer.IsNetworkEnabled = false;
-            computer.IsStorageEnabled = false;
-            computer.IsBatteryEnabled = false;
-            computer.IsPsuEnabled = false;
-            computer.Open();
+            computer = OpenComputer();
 
             using (MemoryMappedFile map = MemoryMappedFile.CreateOrOpen(MapName, 64, MemoryMappedFileAccess.ReadWrite))
             using (MemoryMappedViewAccessor accessor = map.CreateViewAccessor(0, 64))
             {
                 int missingWidgetTicks = 0;
                 DateTime lastWidgetCheck = DateTime.MinValue;
+                double lastGoodTemperature = -1.0;
+                DateTime lastGoodTemperatureAt = DateTime.MinValue;
                 while (true)
                 {
                     if (stop != null && stop.WaitOne(0)) break;
@@ -78,8 +71,37 @@ internal static class SensorBridge
                         }
                     }
 
-                    double temperature;
-                    int status = ReadCpuPackageTemperature(computer, out temperature);
+                    double temperature = -1.0;
+                    int status = 1;
+                    try
+                    {
+                        status = ReadCpuPackageTemperature(computer, out temperature);
+                    }
+                    catch (Exception readError)
+                    {
+                        WriteError("read failed, reopening CPU sensor: " + readError.Message);
+                        try { computer.Close(); } catch { }
+                        try { computer = OpenComputer(); } catch { }
+                        status = 1;
+                        temperature = -1.0;
+                    }
+                    if (status == 0 && !double.IsNaN(temperature) && !double.IsInfinity(temperature) && temperature >= 0.0 && temperature <= 150.0)
+                    {
+                        lastGoodTemperature = temperature;
+                        lastGoodTemperatureAt = DateTime.UtcNow;
+                    }
+                    else if (lastGoodTemperature >= 0.0 && (DateTime.UtcNow - lastGoodTemperatureAt).TotalSeconds <= 15.0)
+                    {
+                        // A single missed or slow sensor refresh must not flicker the widget to "--".
+                        status = 0;
+                        temperature = lastGoodTemperature;
+                    }
+                    if (status != 0 && lastGoodTemperature >= 0.0 &&
+                        (DateTime.UtcNow - lastGoodTemperatureAt).TotalSeconds > 30.0)
+                    {
+                        WriteError("temperature unavailable for over 30s; exiting so the task can restart the helper");
+                        return 1;
+                    }
                     WriteSample(accessor, status, temperature);
 
                     for (int i = 0; i < 10; ++i)
@@ -97,9 +119,25 @@ internal static class SensorBridge
         }
         finally
         {
-            try { computer.Close(); } catch { }
+            if (computer != null) try { computer.Close(); } catch { }
             if (stop != null) stop.Dispose();
         }
+    }
+
+    private static Computer OpenComputer()
+    {
+        Computer computer = new Computer();
+        computer.IsCpuEnabled = true;
+        computer.IsMotherboardEnabled = false;
+        computer.IsControllerEnabled = false;
+        computer.IsGpuEnabled = false;
+        computer.IsMemoryEnabled = false;
+        computer.IsNetworkEnabled = false;
+        computer.IsStorageEnabled = false;
+        computer.IsBatteryEnabled = false;
+        computer.IsPsuEnabled = false;
+        computer.Open();
+        return computer;
     }
 
     private static int ReadCpuPackageTemperature(Computer computer, out double temperature)

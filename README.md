@@ -6,13 +6,11 @@
 - 悬浮窗是独立的 C++ / Win32 原生进程，不把监控搬进 Electron；
 - CPU 使用率、内存、NVIDIA GPU 使用率 / 温度直接读系统接口和 NVML；
 - 真实 CPU 封装温度通过可选的提权只读传感器 helper（LibreHardwareMonitor）读取。
-- 通过 DSH 官方 Host 服务读取当前活跃会话的 Token 吞吐量、DeepSeek 账户余额，以及全部会话正在执行的后台任务与进度。
+- 通过 DSH 官方 Host 服务读取当前会话的瞬时 Token 速度与 DeepSeek 账户余额。
 
 ![主界面](docs/preview-main.png)
 
 ![悬停历史曲线](docs/preview-hover.png)
-
-![全部会话后台任务与逐任务进度](docs/preview-tasks.png)
 
 ![DeepSeek 账户余额](docs/preview-balance.png)
 
@@ -20,12 +18,12 @@
 
 ## DSH 插件
 
-插件包名：`dsh-sysmon-widget`，当前版本 **2.1.0**。
+插件包名：`dsh-sysmon-widget`，当前版本 **2.2.0**。
 
 从 GitHub Release 安装：
 
 ```powershell
-dsh plugin --profile desktop add "https://github.com/mlongm/dsh-sysmon-widget/releases/download/v2.1.0/dsh-sysmon-widget-2.1.0.tgz"
+dsh plugin --profile desktop add "https://github.com/mlongm/dsh-sysmon-widget/releases/download/v2.2.0/dsh-sysmon-widget-2.2.0.tgz"
 ```
 
 也可以在 DSH 的插件管理器中添加这个 tarball URL 或下载后的本地 tarball。插件首次加载时会把自带的 Windows 原生程序、传感器 helper 和 LibreHardwareMonitor 程序集安装到 `%LOCALAPPDATA%\Programs\SystemMonitorWidget`。
@@ -63,9 +61,8 @@ dsh plugin --profile desktop add "https://github.com/mlongm/dsh-sysmon-widget/re
 - **移动**：按住窗口任意位置拖动，位置写入当前用户设置。
 - **隐藏 / 显示**：单击托盘图标、按 `Ctrl+Alt+M`，或用 `/sysmon hide|show`。
 - **前五项监控**：CPU 温度、CPU 占用、内存占用、显卡温度、显卡占用；悬停显示最近 60 秒折线图、时间轴、刻度、当前值、最低 / 平均 / 最高。
-- **Token/s**：当前活跃会话（最近产生事件的会话）的模型输出吞吐，与 DSH 底栏的 `sessionStats` 口径一致：`decodeTokens ÷ decodeMs`；数字固定金色，悬停显示最近 60 秒吞吐曲线和统计值。
+- **Token/s（瞬时）**：监听 DSH 的 `agent/assistant-stream`，按实时到达的正文、推理和工具参数增量估算瞬时输出速度；取最近 2 秒滑动窗口的每秒 Token 数，每 0.5 秒发布、窗口每秒重绘。数字固定金色，悬停显示最近 60 秒瞬时吞吐曲线、当前 / 最低 / 平均 / 最高；生成结束后回到 `0.0`。该值不再使用会话累计平均，因此会随生成快慢和停顿真实起伏。
 - **余额**：当前登录的 DeepSeek 账户充值钱包余额，每 60 秒通过 DSH 官方账户服务刷新；数字固定青色，悬停显示赠送余额、登录状态与刷新说明。未登录、未提供账户服务或查询失败显示 `--`，不会把失败显示成零余额。
-- **DSH任务**：汇总全部活动会话的后台任务，统计 `running` 与 `stopping` 状态；数字固定紫色。悬停列出每个任务的标签与当前进度，优先使用任务的 `progress` / `detail`，没有显式进度时回退到最近一行输出；任务过多时窗口自动加高，最多展示 18 行并提示剩余数量。
 - **右键菜单**：显示 / 隐藏、始终置顶、开机自动启动、CPU 温度授权、退出。
 - **退出**：右键菜单或 `/sysmon quit`；托盘图标、全局热键、传感器 helper 都会一起清理。
 - **重复打开**：再次启动只会唤出已有窗口，不会多开。
@@ -82,6 +79,15 @@ dsh plugin --profile desktop add "https://github.com/mlongm/dsh-sysmon-widget/re
 
 永久授权的计划任务只启动 `SensorBridge.exe --run`，helper 检测到 `SystemMonitorWidget` 进程退出后自动结束。可通过 `/sysmon auth` 切换回临时 / 拒绝来撤销。
 
+### CPU 温度稳定性
+
+偶尔出现 `--` 通常来自两个瞬时路径：helper 的某次传感器刷新失败或太慢，或者 helper 意外退出后没有进程重新拉起。v2.2.0 新增了容错与自动恢复：
+
+- helper 读取异常时会重建 LibreHardwareMonitor 的 CPU 传感器实例并继续采样；短暂读不到时沿用最近一次有效温度最多 15 秒。
+- 原生窗口允许共享内存更新时间延长到 10 秒，并在缺失时保留最近有效读数最多 45 秒，不再因单个采样空窗闪烁为 `--`。
+- 永久授权下窗口每隔 8 秒检查一次，持续无有效温度时通过按需计划任务自动重启 helper；helper 连续 30 秒无法读取会主动退出等待重启。临时授权不会静默提权重试。
+- 只有未授权、主动拒绝、硬件不提供传感器，或 helper 停止超过保持期时才显示 `--`。
+
 ### 数据来源
 
 | 指标 | 来源 |
@@ -91,9 +97,8 @@ dsh plugin --profile desktop add "https://github.com/mlongm/dsh-sysmon-widget/re
 | 内存占用率 | `GlobalMemoryStatusEx` 物理内存总量 / 可用量 |
 | 显卡温度 | NVIDIA NVML `nvmlDeviceGetTemperature` |
 | 显卡占用率 | NVIDIA NVML `nvmlDeviceGetUtilizationRates` |
-| Token/s | DSH `sessionProjections` 的 `sessionStats` 投影（当前活跃会话）；每秒更新，口径同 DSH 底栏 |
+| Token/s（瞬时） | DSH `agent/assistant-stream` 的 `text-delta` / `reasoning-delta` / `tool-call-delta`；按 DSH tokenMeter 同款 `4 字符 ≈ 1 Token` 启发式估算，2 秒滑动窗口每秒刷新 |
 | 余额 | DSH `deepseekAccount` 官方服务 `getBalance`（当前登录 DeepSeek 账户）；每 60 秒刷新 |
-| DSH任务 | DSH `sessions.list()` 逐会话读取 `jobs.list(sessionId)`，合并去重 `running` / `stopping` 任务；悬停显示标签、进度或最近输出、状态 |
 
 GPU 数据通过系统已有 NVIDIA 驱动 `nvml.dll` 直接读取；不调用 `nvidia-smi`，不启动额外 GPU 进程。非 NVIDIA 或没有 NVML 时 GPU 两项显示 `--`。
 
@@ -107,13 +112,12 @@ GPU 数据通过系统已有 NVIDIA 驱动 `nvml.dll` 直接读取；不调用 `
 
 CPU / GPU 占用率、内存占用率直接按 `0–100%` 映射；CPU / GPU 温度按 `30–100°C` 映射到 `0–100%`。未授权 / 无数据用中性灰。大数字使用同色系的轻微提亮色，避免暗红在深色背景上看不清；进度条和曲线仍体现连续渐变。
 
-后三项 DSH 指标不使用渐变，数字和图标均为固定色：
+后两项 DSH 指标不使用渐变，数字和图标均为固定色：
 
 - Token/s：金色 `#FBBF24`（悬停吞吐曲线也使用金色）
 - 余额：青色 `#22D3EE`
-- DSH任务：紫色 `#A78BFA`
 
-后三项没有百分比进度条；无数据时显示 `--` 或中性灰。Token 吞吐量与 DSH 底栏同为会话累计解码平均值，会随完成的步骤更新，并非逐 token 脉冲速度；多个会话同时运行时，它跟随最近产生活动的会话。
+后两项没有百分比进度条；无数据时显示 `--` 或中性灰。Token/s 是从模型实际流式输出增量得到的瞬时估算值：显示在生成时持续起伏、停止时归零，不再与 DSH 底栏的会话累计平均速度相同。由于 DSH 流协议不在每个 delta 上附带精确 Token 数，这里采用与 DSH 估算器一致的 4 字符≈1 Token 口径，数值属于瞬时估算而非计费 Token；多个会话同时流式输出时跟随最近产生输出增量的会话。
 
 ## 安全与资源
 
@@ -122,7 +126,7 @@ CPU / GPU 占用率、内存占用率直接按 `0–100%` 映射；CPU / GPU 温
 - **不留常驻服务**：临时授权只活一个 helper 进程；永久授权是计划任务按需启动 helper，没有登录触发，悬浮窗退出后 helper 自动退出。
 - **退出清理**：移除托盘图标、注销热键、关闭 NVML、写停止事件并释放 GDI 对象。
 - 在 Windows 11 + i5-13600K + RTX 4070 上实测（授权后，含已加载的驱动库）：悬浮窗工作集约 **34–38 MB**、私有约 **22–24 MB**；helper 工作集约 **36–39 MB**、私有约 **23–25 MB**。拒绝授权时 helper 不运行，只剩悬浮窗自身与 NVML。进程禁用了 IME，并使用自绘授权窗口，不额外加载输入法或 Direct2D。
-- 只保存必要状态到 `HKCU\Software\SystemMonitorWidget`（`X`、`Y`、`Topmost`、`AuthMode`）；开机自动启动仍需手动勾选，才写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\SystemMonitorWidget`。DSH 插件每秒把当前指标与任务进度写入安装目录的临时 `dsh-metrics.txt` 供原生窗口读取，插件卸载或停用时删除该文件。Token/s 与任务曲线只保存在悬浮窗内存环形缓冲中，不额外写盘。
+- 只保存必要状态到 `HKCU\Software\SystemMonitorWidget`（`X`、`Y`、`Topmost`、`AuthMode`）；开机自动启动仍需手动勾选，才写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\SystemMonitorWidget`。DSH 插件每 0.5 秒把瞬时 Token 速度与余额状态写入安装目录的临时 `dsh-metrics.txt` 供原生窗口读取，插件卸载或停用时删除该文件。Token/s 历史曲线只保存在悬浮窗内存环形缓冲中，不额外写盘。
 
 ## 构建
 
