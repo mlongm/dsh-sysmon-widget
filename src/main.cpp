@@ -32,6 +32,7 @@ namespace {
 const wchar_t* kMainClass = L"SystemMonitorWidgetClass";
 const wchar_t* kHoverClass = L"SystemMonitorWidgetHoverClass";
 const wchar_t* kAuthClass = L"SystemMonitorWidgetAuthClass";
+const wchar_t* kAppearanceClass = L"SystemMonitorWidgetAppearanceClass";
 const wchar_t* kSingleMutex = L"Local\\SystemMonitorWidgetSingleton";
 const wchar_t* kSettingsKey = L"Software\\SystemMonitorWidget";
 const wchar_t* kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -49,6 +50,8 @@ const UINT kQueryTrayError = WM_APP + 4;
 const UINT kHideFromCommand = WM_APP + 6;
 const UINT kToggleFromCommand = WM_APP + 7;
 const UINT kAuthFromCommand = WM_APP + 8;
+const UINT kAppearanceFromCommand = WM_APP + 9;
+const UINT kTokenPeriodFromCommand = WM_APP + 10;
 const UINT_PTR kSampleTimer = 1;
 const int kHotkeyId = 1;
 
@@ -62,6 +65,15 @@ const int kBaseAuthHeight = 380;
 const int kHistorySamples = 60;
 const int kHotkeyModifiers = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
 const UINT kHotkeyVk = 'M';
+const int kBaseAppearanceWidth = 520;
+const int kBaseAppearanceHeight = 390;
+const int kDefaultOpacity = 100;
+const int kDefaultSizePercent = 100;
+const int kMinOpacity = 40;
+const int kMaxOpacity = 100;
+const int kMinSizePercent = 70;
+const int kMaxSizePercent = 150;
+const COLORREF kDefaultBgColor = RGB(15, 23, 42);
 
 enum MenuCommand {
   kMenuToggle = 1001,
@@ -69,6 +81,16 @@ enum MenuCommand {
   kMenuAutoStart = 1003,
   kMenuExit = 1004,
   kMenuAuth = 1005,
+  kMenuAppearance = 1006,
+  kMenuTokenDay = 1010,
+  kMenuTokenMonth = 1011,
+  kMenuTokenYear = 1012,
+};
+
+enum TokenPeriod {
+  kTokenDay = 0,
+  kTokenMonth = 1,
+  kTokenYear = 2,
 };
 
 enum MetricId {
@@ -116,6 +138,22 @@ const COLORREF kGradientAmber = RGB(234, 179, 8);
 const COLORREF kGradientDarkRed = RGB(127, 29, 29);
 const COLORREF kDshGold = RGB(251, 191, 36);
 const COLORREF kDshCyan = RGB(34, 211, 238);
+const COLORREF kBgPalette[] = {
+    RGB(15, 23, 42),  // 深蓝
+    RGB(9, 9, 11),    // 午夜黑
+    RGB(31, 41, 55),  // 石墨灰
+    RGB(5, 46, 43),   // 墨绿
+    RGB(36, 27, 58),  // 暗紫
+    RGB(23, 37, 84),  // 藏青
+    RGB(59, 18, 32),  // 酒红
+    RGB(59, 42, 32),  // 深棕
+};
+const int kBgPaletteCount = static_cast<int>(sizeof(kBgPalette) / sizeof(kBgPalette[0]));
+
+struct TokenUsageBucket {
+  std::wstring label;
+  unsigned long long tokens = 0;
+};
 
 struct DshMetrics {
   bool available = false;
@@ -124,6 +162,10 @@ struct DshMetrics {
   std::wstring balanceMain;
   std::wstring balanceBonus;
   uint64_t balanceUpdated = 0;
+  std::wstring historyState = L"loading";
+  std::vector<TokenUsageBucket> dayUsage;
+  std::vector<TokenUsageBucket> monthUsage;
+  std::vector<TokenUsageBucket> yearUsage;
 };
 
 struct SensorSharedMemory {
@@ -173,6 +215,11 @@ struct AppState {
   HFONT smallFont = nullptr;
   HFONT authTitleFont = nullptr;
   HFONT authButtonFont = nullptr;
+  HFONT fixedTitleFont = nullptr;
+  HFONT fixedBodyFont = nullptr;
+  HFONT fixedSmallFont = nullptr;
+  HFONT fixedValueFont = nullptr;
+  HFONT fixedButtonFont = nullptr;
   int dpi = 96;
   bool topmost = true;
   bool autoStart = false;
@@ -193,6 +240,21 @@ struct AppState {
   int authHover = -1;
   RECT authButtons[3] = {};
   Buffer authBack;
+  int opacityPercent = kDefaultOpacity;
+  int sizePercent = kDefaultSizePercent;
+  COLORREF bgColor = kDefaultBgColor;
+  int tokenPeriod = kTokenDay;
+  bool appearancePromptActive = false;
+  HWND appearanceDialog = nullptr;
+  int appearanceHover = -1;
+  int appearanceDrag = -1;
+  RECT appearanceOpacityTrack = {};
+  RECT appearanceSizeTrack = {};
+  RECT appearanceSwatches[kBgPaletteCount] = {};
+  RECT appearanceCloseButton = {};
+  RECT appearanceResetButton = {};
+  RECT appearanceDoneButton = {};
+  Buffer appearanceBack;
   int hoverMetric = kCpuUse;
   int mainWidth = 0;
   double history[kMetricCount][kHistorySamples] = {};
@@ -208,9 +270,15 @@ struct AppState {
 
 AppState g;
 UINT g_taskbarCreatedMessage = 0;
+void CreateFonts();
+
+int U(int value) {
+  return MulDiv(value, g.dpi, 96);
+}
 
 int S(int value) {
-  return MulDiv(value, g.dpi, 96);
+  const int scaledDpi = MulDiv(g.dpi, g.sizePercent, 100);
+  return MulDiv(value, scaledDpi, 96);
 }
 
 std::wstring FormatPct(double value) {
@@ -233,6 +301,21 @@ std::wstring FormatTokenSpeed(double value, bool withUnit = false) {
   std::wstring text(buffer);
   if (withUnit) text += L" tok/s";
   return text;
+}
+
+std::wstring FormatTokenAmount(double value) {
+  if (!std::isfinite(value) || value < 0.0) return L"--";
+  wchar_t buffer[64] = {};
+  if (value >= 100000000.0) {
+    const double yi = value / 100000000.0;
+    std::swprintf(buffer, 64, yi >= 100.0 ? L"%.0f亿" : yi >= 10.0 ? L"%.1f亿" : L"%.2f亿", yi);
+  } else if (value >= 10000.0) {
+    const double wan = value / 10000.0;
+    std::swprintf(buffer, 64, wan >= 100.0 ? L"%.0f万" : wan >= 10.0 ? L"%.1f万" : L"%.2f万", wan);
+  } else {
+    std::swprintf(buffer, 64, L"%.0f", value);
+  }
+  return buffer;
 }
 
 std::wstring Utf8OrAcpToWide(const char* text) {
@@ -309,6 +392,12 @@ void DrawTextBlock(HDC dc, const std::wstring& text, int x, int y, int width, in
 }
 
 HFONT CreateWidgetFont(int pointSize, int weight, const wchar_t* face) {
+  const int scaledDpi = MulDiv(g.dpi, g.sizePercent, 100);
+  return CreateFontW(-MulDiv(pointSize, scaledDpi, 72), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                     OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, face);
+}
+
+HFONT CreateFixedUIFont(int pointSize, int weight, const wchar_t* face) {
   return CreateFontW(-MulDiv(pointSize, g.dpi, 72), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                      OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, face);
 }
@@ -716,6 +805,20 @@ bool SetAutoStart(bool enabled) {
 void LoadSettings() {
   DWORD topmost = 1;
   if (ReadDword(L"Topmost", &topmost)) g.topmost = topmost != 0;
+  DWORD opacity = kDefaultOpacity;
+  if (ReadDword(L"Opacity", &opacity) && opacity >= kMinOpacity && opacity <= kMaxOpacity) {
+    g.opacityPercent = static_cast<int>(opacity);
+  }
+  DWORD sizePercent = kDefaultSizePercent;
+  if (ReadDword(L"SizePercent", &sizePercent) && sizePercent >= kMinSizePercent && sizePercent <= kMaxSizePercent) {
+    g.sizePercent = static_cast<int>(sizePercent);
+  }
+  DWORD bgColor = static_cast<DWORD>(kDefaultBgColor);
+  if (ReadDword(L"BgColor", &bgColor)) g.bgColor = static_cast<COLORREF>(bgColor);
+  DWORD tokenPeriod = kTokenDay;
+  if (ReadDword(L"TokenPeriod", &tokenPeriod) && tokenPeriod <= kTokenYear) {
+    g.tokenPeriod = static_cast<int>(tokenPeriod);
+  }
   DWORD x = 0;
   DWORD y = 0;
   if (ReadDword(L"X", &x) && ReadDword(L"Y", &y)) {
@@ -870,7 +973,7 @@ bool ReadDshMetrics(DshMetrics& target) {
     const std::wstring line = TrimRight(Utf8OrAcpToWide(bytes.substr(cursor, end - cursor).c_str()));
     cursor = end + 1;
     if (!magic) {
-      if (line != L"DSHM2") return false;
+      if (line != L"DSHM3") return false;
       magic = true;
       continue;
     }
@@ -891,6 +994,17 @@ bool ReadDshMetrics(DshMetrics& target) {
       parsed.balanceBonus = value;
     } else if (key == L"balanceUpdated") {
       parsed.balanceUpdated = static_cast<uint64_t>(std::wcstoull(value.c_str(), nullptr, 10));
+    } else if (key == L"historyState") {
+      parsed.historyState = value;
+    } else if (key == L"day" || key == L"month" || key == L"year") {
+      const size_t tab = value.find(L'\t');
+      if (tab == std::wstring::npos) continue;
+      TokenUsageBucket bucket;
+      bucket.label = value.substr(0, tab);
+      bucket.tokens = static_cast<unsigned long long>(std::wcstoull(value.c_str() + tab + 1, nullptr, 10));
+      if (key == L"day") parsed.dayUsage.push_back(std::move(bucket));
+      else if (key == L"month") parsed.monthUsage.push_back(std::move(bucket));
+      else parsed.yearUsage.push_back(std::move(bucket));
     }
   }
   if (!magic || timestamp == 0) return false;
@@ -974,7 +1088,7 @@ bool StartScheduledSensor() {
 void AppendHistory() {
   const double values[kMetricCount] = {
       g.metrics.cpuTemp, g.metrics.cpuUsage, g.metrics.memUsage, g.metrics.gpuTemp,
-      g.metrics.gpuUsage, g.dsh.available ? g.dsh.throughput : -1.0, -1.0};
+      g.metrics.gpuUsage, -1.0, -1.0};
   for (int metric = 0; metric < kMetricCount; ++metric) {
     for (int i = kHistorySamples - 1; i > 0; --i) {
       g.history[metric][i] = g.history[metric][i - 1];
@@ -1034,6 +1148,18 @@ COLORREF LerpColor(COLORREF a, COLORREF b, double t) {
 
 COLORREF LightenColor(COLORREF color, double amount) {
   return LerpColor(color, RGB(255, 255, 255), amount);
+}
+
+COLORREF BgColor() {
+  return g.bgColor;
+}
+
+COLORREF HoverBgColor() {
+  return LerpColor(g.bgColor, RGB(0, 0, 0), 0.34);
+}
+
+COLORREF BorderColor() {
+  return LightenColor(g.bgColor, 0.18);
 }
 
 COLORREF PercentColor(double percent) {
@@ -1106,7 +1232,7 @@ void DrawThermometerIcon(HDC dc, int x, int y, COLORREF color) {
   RoundRect(dc, x + S(6), y + S(1), x + S(11), y + S(12), S(4), S(4));
   Ellipse(dc, x + S(4), y + S(8), x + S(13), y + S(16));
   SelectObject(dc, GetStockObject(NULL_PEN));
-  HBRUSH innerBrush = CreateSolidBrush(kColorBg);
+  HBRUSH innerBrush = CreateSolidBrush(BgColor());
   HGDIOBJ oldInnerBrush = SelectObject(dc, innerBrush);
   Ellipse(dc, x + S(7), y + S(11), x + S(10), y + S(14));
   SelectObject(dc, oldInnerBrush);
@@ -1226,9 +1352,9 @@ void DrawMetricIcon(HDC dc, MetricId id, int x, int y, COLORREF color) {
 }
 
 void DrawMainContent(HDC dc, int width, int height) {
-  FillRectSolid(dc, 0, 0, width, height, kColorBg);
+  FillRectSolid(dc, 0, 0, width, height, BgColor());
   const int radius = S(20);
-  HPEN borderPen = CreatePen(PS_SOLID, std::max(1, S(1)), kColorBorder);
+  HPEN borderPen = CreatePen(PS_SOLID, std::max(1, S(1)), BorderColor());
   HGDIOBJ oldPen = SelectObject(dc, borderPen);
   HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
   RoundRect(dc, 0, 0, width, height, radius, radius);
@@ -1404,10 +1530,109 @@ void DrawBalanceHoverContent(HDC dc, int width, int height, int left, int right)
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
+void DrawTokenUsageHoverContent(HDC dc, int width, int height, int left, int right) {
+  (void)width;
+  const int period = std::max(static_cast<int>(kTokenDay), std::min(static_cast<int>(kTokenYear), g.tokenPeriod));
+  const std::vector<TokenUsageBucket>& buckets = period == kTokenDay
+      ? g.dsh.dayUsage
+      : period == kTokenMonth ? g.dsh.monthUsage : g.dsh.yearUsage;
+  const wchar_t* periodNames[] = {L"按日", L"按月", L"按年"};
+  const wchar_t* rangeNames[] = {L"最近 30 天", L"最近 12 个月", L"最近 5 年"};
+  const wchar_t* tabs[] = {L"日", L"月", L"年"};
+
+  DrawTextBlock(dc, L"Token 消耗量", left, S(8), right - left - S(170), S(22), g.titleFont, kColorText,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+  for (int i = 0; i < 3; ++i) {
+    const int tabLeft = right - S(150) + i * S(50);
+    DrawTextBlock(dc, tabs[i], tabLeft, S(6), S(42), S(24), g.titleFont,
+                  i == period ? kDshGold : kColorMuted, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    if (i == period) FillRectSolid(dc, tabLeft + S(10), S(31), tabLeft + S(32), S(33), kDshGold);
+  }
+
+  double total = 0.0;
+  double maximum = 0.0;
+  for (const TokenUsageBucket& bucket : buckets) {
+    const double value = static_cast<double>(bucket.tokens);
+    total += value;
+    if (value > maximum) maximum = value;
+  }
+  DrawTextBlock(dc, L"合计", left, S(34), S(42), S(26), g.bodyFont, kColorLabel,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+  DrawTextBlock(dc, FormatTokenAmount(total), left + S(44), S(31), S(150), S(29), g.valueFont, kDshGold,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+  DrawTextBlock(dc, std::wstring(periodNames[period]) + L" · " + rangeNames[period], left + S(196), S(35),
+                right - left - S(196), S(22), g.smallFont, kColorMuted,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+  const int plotLeft = left + S(50);
+  const int plotRight = right;
+  const int plotTop = S(68);
+  const int plotBottom = height - S(34);
+  const COLORREF plotBg = LerpColor(g.bgColor, RGB(0, 0, 0), 0.55);
+  FillRectSolid(dc, plotLeft, plotTop, plotRight, plotBottom, plotBg);
+
+  const bool loading = g.dsh.available && (g.dsh.historyState == L"loading" || g.dsh.historyState.empty());
+  const bool unavailable = !g.dsh.available || g.dsh.historyState == L"unavailable";
+  const bool failed = g.dsh.available && g.dsh.historyState == L"error";
+  const bool drawable = !loading && !unavailable && !failed && buckets.size() > 0 && maximum > 0.0;
+  const double high = drawable ? maximum * 1.08 : 1.0;
+
+  for (int row = 0; row <= 2; ++row) {
+    const int y = plotTop + (plotBottom - plotTop) * row / 2;
+    FillRectSolid(dc, plotLeft, y, plotRight, y + std::max(1, S(1)), kColorDivider);
+    const double axisValue = high - (high * row) / 2.0;
+    DrawTextBlock(dc, FormatTokenAmount(axisValue), S(3), y - S(8), plotLeft - S(8), S(16), g.smallFont,
+                  kColorMuted, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+  }
+
+  const int count = static_cast<int>(buckets.size());
+  if (drawable) {
+    const double slotWidth = static_cast<double>(plotRight - plotLeft) / count;
+    const int gap = std::max(S(2), static_cast<int>(slotWidth / 5.0));
+    const int barWidth = std::max(S(2), static_cast<int>(std::floor(slotWidth)) - gap);
+    const int plotHeight = plotBottom - plotTop - S(3);
+    for (int i = 0; i < count; ++i) {
+      const double value = static_cast<double>(buckets[static_cast<size_t>(i)].tokens);
+      if (value <= 0.0) continue;
+      const int barHeight = std::max(S(1), static_cast<int>(std::lround(value / high * plotHeight)));
+      const int barLeft = plotLeft + static_cast<int>(std::lround(i * slotWidth + (slotWidth - barWidth) / 2.0));
+      const int barTop = plotBottom - barHeight;
+      FillRectSolid(dc, barLeft, std::max(plotTop, barTop), barLeft + barWidth, plotBottom, kDshGold);
+    }
+  } else {
+    std::wstring message = L"暂无已记录的 Token 消耗";
+    if (loading) message = L"正在汇总历史会话的 Token 消耗…";
+    else if (unavailable) message = L"当前 DSH 未提供历史会话查询";
+    else if (failed) message = L"Token 历史读取失败，稍后会自动重试";
+    DrawTextBlock(dc, message, plotLeft + S(8), plotTop, plotRight - plotLeft - S(16), plotBottom - plotTop,
+                  g.bodyFont, kColorMuted, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+  }
+
+  if (count > 0) {
+    std::vector<int> tickIndices;
+    if (count <= 5) {
+      for (int i = 0; i < count; ++i) tickIndices.push_back(i);
+    } else if (count >= 30) {
+      tickIndices = {0, 6, 12, 18, 24, count - 1};
+    } else {
+      tickIndices = {0, 3, 6, 9, count - 1};
+    }
+    const double slotWidth = static_cast<double>(plotRight - plotLeft) / count;
+    for (const int index : tickIndices) {
+      if (index < 0 || index >= count) continue;
+      std::wstring label = buckets[static_cast<size_t>(index)].label;
+      if (period == kTokenMonth && label.size() >= 7) label = label.substr(2);
+      const int center = plotLeft + static_cast<int>(std::lround((index + 0.5) * slotWidth));
+      DrawTextBlock(dc, label, center - S(32), height - S(28), S(64), S(18), g.smallFont, kColorMuted,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+  }
+}
+
 void DrawHoverContent(HDC dc, int width, int height) {
-  FillRectSolid(dc, 0, 0, width, height, kColorHoverBg);
+  FillRectSolid(dc, 0, 0, width, height, HoverBgColor());
   const int radius = S(18);
-  HPEN borderPen = CreatePen(PS_SOLID, std::max(1, S(1)), kColorBorder);
+  HPEN borderPen = CreatePen(PS_SOLID, std::max(1, S(1)), BorderColor());
   HGDIOBJ oldPen = SelectObject(dc, borderPen);
   HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
   RoundRect(dc, 0, 0, width, height, radius, radius);
@@ -1420,6 +1645,10 @@ void DrawHoverContent(HDC dc, int width, int height) {
   const int right = width - S(16);
   if (id == kBalance) {
     DrawBalanceHoverContent(dc, width, height, left, right);
+    return;
+  }
+  if (id == kTokenSpeed) {
+    DrawTokenUsageHoverContent(dc, width, height, left, right);
     return;
   }
   const double current = MetricValue(id);
@@ -1448,7 +1677,7 @@ void DrawHoverContent(HDC dc, int width, int height) {
   const int plotRight = right;
   const int plotTop = S(70);
   const int plotBottom = height - S(34);
-  const COLORREF plotBg = RGB(8, 13, 25);
+  const COLORREF plotBg = LerpColor(g.bgColor, RGB(0, 0, 0), 0.55);
   FillRectSolid(dc, plotLeft, plotTop, plotRight, plotBottom, plotBg);
   for (int row = 0; row <= 2; ++row) {
     const int y = plotTop + (plotBottom - plotTop) * row / 2;
@@ -1868,6 +2097,409 @@ void PromptForAuthorization() {
   if (choice != 0) ApplyAuthorizationChoice(choice);
 }
 
+// ---- Appearance -----------------------------------------------------------
+
+const int kAppearanceHoverOpacity = 10;
+const int kAppearanceHoverSize = 11;
+const int kAppearanceHoverReset = 20;
+const int kAppearanceHoverDone = 21;
+const int kAppearanceHoverClose = 22;
+
+void ApplyLayeredAppearance() {
+  const int clamped = std::max(kMinOpacity, std::min(kMaxOpacity, g.opacityPercent));
+  const BYTE alpha = static_cast<BYTE>(std::lround(clamped * 255.0 / 100.0));
+  if (g.window != nullptr) SetLayeredWindowAttributes(g.window, 0, alpha, LWA_ALPHA);
+  if (g.hover != nullptr) SetLayeredWindowAttributes(g.hover, 0, alpha, LWA_ALPHA);
+}
+
+void ApplyWidgetSize() {
+  CreateFonts();
+  if (g.window != nullptr) {
+    RECT rect = {};
+    GetWindowRect(g.window, &rect);
+    const int oldWidth = rect.right - rect.left;
+    const int oldHeight = rect.bottom - rect.top;
+    const int width = S(kBaseWidth);
+    const int height = S(kBaseHeight);
+    int x = rect.left + (oldWidth - width) / 2;
+    int y = rect.top + (oldHeight - height) / 2;
+    ClampWindowToMonitor(g.window, &x, &y, width, height);
+    SetWindowPos(g.window, nullptr, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+    ApplyRoundedRegion(g.window, width, height, S(20));
+    g.hasSavedPosition = true;
+    g.savedX = x;
+    g.savedY = y;
+    SaveWindowPosition(x, y);
+    g.historyCount = 0;
+    InvalidateRect(g.window, nullptr, FALSE);
+  }
+  if (g.hover != nullptr) {
+    if (g.hoverVisible) {
+      PositionHover();
+    } else {
+      const int hoverWidth = S(kBaseHoverWidth);
+      const int hoverHeight = S(kBaseHoverHeight);
+      SetWindowPos(g.hover, nullptr, 0, 0, hoverWidth, hoverHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+      ApplyRoundedRegion(g.hover, hoverWidth, hoverHeight, S(18));
+    }
+    InvalidateRect(g.hover, nullptr, FALSE);
+  }
+}
+
+void ApplyBackgroundAppearance() {
+  if (g.window != nullptr) InvalidateRect(g.window, nullptr, FALSE);
+  if (g.hover != nullptr && g.hoverVisible) InvalidateRect(g.hover, nullptr, FALSE);
+  if (g.appearanceDialog != nullptr) InvalidateRect(g.appearanceDialog, nullptr, FALSE);
+}
+
+void SetOpacityPercent(int value) {
+  value = std::max(kMinOpacity, std::min(kMaxOpacity, value));
+  value = ((value + 2) / 5) * 5;
+  value = std::max(kMinOpacity, std::min(kMaxOpacity, value));
+  if (value == g.opacityPercent) return;
+  g.opacityPercent = value;
+  WriteDword(L"Opacity", static_cast<DWORD>(value));
+  ApplyLayeredAppearance();
+  if (g.appearanceDialog != nullptr) InvalidateRect(g.appearanceDialog, nullptr, FALSE);
+}
+
+void SetSizePercent(int value) {
+  value = std::max(kMinSizePercent, std::min(kMaxSizePercent, value));
+  value = ((value + 2) / 5) * 5;
+  value = std::max(kMinSizePercent, std::min(kMaxSizePercent, value));
+  if (value == g.sizePercent) return;
+  g.sizePercent = value;
+  WriteDword(L"SizePercent", static_cast<DWORD>(value));
+  ApplyWidgetSize();
+  if (g.appearanceDialog != nullptr) InvalidateRect(g.appearanceDialog, nullptr, FALSE);
+}
+
+void SetBackgroundColor(COLORREF color) {
+  if (color == g.bgColor) return;
+  g.bgColor = color;
+  WriteDword(L"BgColor", static_cast<DWORD>(color));
+  ApplyBackgroundAppearance();
+}
+
+void LayoutAppearanceControls(int width, int height) {
+  const int right = width - U(24);
+  g.appearanceCloseButton = {right - U(30), U(12), right, U(44)};
+  g.appearanceOpacityTrack = {U(156), U(94), width - U(122), U(102)};
+  g.appearanceSizeTrack = {U(156), U(160), width - U(122), U(168)};
+  const int swatchSize = U(42);
+  const int gap = U(14);
+  const int total = kBgPaletteCount * swatchSize + (kBgPaletteCount - 1) * gap;
+  const int start = (width - total) / 2;
+  const int top = U(244);
+  for (int i = 0; i < kBgPaletteCount; ++i) {
+    const int x = start + i * (swatchSize + gap);
+    g.appearanceSwatches[i] = {x, top, x + swatchSize, top + swatchSize};
+  }
+  g.appearanceResetButton = {U(24), height - U(72), U(150), height - U(30)};
+  g.appearanceDoneButton = {width - U(150), height - U(72), width - U(24), height - U(30)};
+}
+
+void DrawAppearanceSlider(HDC dc, const RECT& track, int percent, int minimum, int maximum) {
+  const int radius = std::max(1, static_cast<int>((track.bottom - track.top) / 2));
+  HBRUSH background = CreateSolidBrush(RGB(30, 41, 59));
+  HGDIOBJ oldBrush = SelectObject(dc, background);
+  HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+  RoundRect(dc, track.left, track.top, track.right, track.bottom, radius * 2, radius * 2);
+  const double fraction = static_cast<double>(percent - minimum) / static_cast<double>(maximum - minimum);
+  const int knobX = track.left + static_cast<int>(std::lround(fraction * (track.right - track.left)));
+  const int midY = (track.top + track.bottom) / 2;
+  const int knobRadius = U(8);
+  HBRUSH filled = CreateSolidBrush(kDshGold);
+  SelectObject(dc, filled);
+  if (knobX > track.left) RoundRect(dc, track.left, track.top, knobX, track.bottom, radius * 2, radius * 2);
+  SelectObject(dc, filled);
+  Ellipse(dc, knobX - knobRadius, midY - knobRadius, knobX + knobRadius, midY + knobRadius);
+  SelectObject(dc, oldPen);
+  SelectObject(dc, oldBrush);
+  DeleteObject(background);
+  DeleteObject(filled);
+}
+
+void DrawAppearanceContent(HDC dc, int width, int height) {
+  FillRectSolid(dc, 0, 0, width, height, g.bgColor);
+  HPEN borderPen = CreatePen(PS_SOLID, std::max(1, U(1)), BorderColor());
+  HGDIOBJ oldPen = SelectObject(dc, borderPen);
+  HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+  RoundRect(dc, 0, 0, width, height, U(20), U(20));
+  SelectObject(dc, oldBrush);
+  SelectObject(dc, oldPen);
+  DeleteObject(borderPen);
+
+  const int left = U(24);
+  const int right = width - U(24);
+  DrawTextBlock(dc, L"外观设置", left, U(14), U(260), U(34), g.fixedTitleFont, kColorText,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+  DrawTextBlock(dc, L"×", g.appearanceCloseButton.left, U(12), U(30), U(30), g.fixedTitleFont,
+                g.appearanceHover == kAppearanceHoverClose ? kColorText : kColorMuted,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+  DrawTextBlock(dc, L"拖动滑块即时预览；设置写入当前用户并自动保存。", left, U(50), right - left, U(22),
+                g.fixedSmallFont, kColorLabel, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+  DrawTextBlock(dc, L"透明度", left, U(82), U(110), U(28), g.fixedBodyFont, kColorText,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+  DrawTextBlock(dc, std::to_wstring(g.opacityPercent) + L"%", width - U(112), U(80), U(92), U(30),
+                g.fixedValueFont, kDshGold, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+  DrawAppearanceSlider(dc, g.appearanceOpacityTrack, g.opacityPercent, kMinOpacity, kMaxOpacity);
+  DrawTextBlock(dc, L"40%", g.appearanceOpacityTrack.left, U(106), U(60), U(18), g.fixedSmallFont, kColorMuted,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+  DrawTextBlock(dc, L"100%", g.appearanceOpacityTrack.right - U(60), U(106), U(60), U(18), g.fixedSmallFont,
+                kColorMuted, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+
+  DrawTextBlock(dc, L"大小", left, U(148), U(110), U(28), g.fixedBodyFont, kColorText,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+  DrawTextBlock(dc, std::to_wstring(g.sizePercent) + L"%", width - U(112), U(146), U(92), U(30),
+                g.fixedValueFont, kDshGold, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+  DrawAppearanceSlider(dc, g.appearanceSizeTrack, g.sizePercent, kMinSizePercent, kMaxSizePercent);
+  DrawTextBlock(dc, L"70%", g.appearanceSizeTrack.left, U(172), U(60), U(18), g.fixedSmallFont, kColorMuted,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+  DrawTextBlock(dc, L"150%", g.appearanceSizeTrack.right - U(60), U(172), U(60), U(18), g.fixedSmallFont,
+                kColorMuted, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+
+  const wchar_t* paletteNames[] = {L"深蓝", L"午夜黑", L"石墨灰", L"墨绿", L"暗紫", L"藏青", L"酒红", L"深棕"};
+  int selectedPalette = -1;
+  for (int i = 0; i < kBgPaletteCount; ++i) {
+    if (kBgPalette[i] == g.bgColor) selectedPalette = i;
+  }
+  const std::wstring backgroundText = std::wstring(L"背景色 · ") +
+      (selectedPalette >= 0 ? paletteNames[selectedPalette] : L"自定义");
+  DrawTextBlock(dc, backgroundText, left, U(210), U(300), U(28), g.fixedBodyFont, kColorText,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+  for (int i = 0; i < kBgPaletteCount; ++i) {
+    const RECT& swatch = g.appearanceSwatches[i];
+    const bool selected = i == selectedPalette;
+    const bool hovered = g.appearanceHover == i;
+    const COLORREF border = selected ? kDshGold : hovered ? kColorText : BorderColor();
+    const int penWidth = std::max(1, U(selected ? 3 : 1));
+    HBRUSH brush = CreateSolidBrush(kBgPalette[i]);
+    HPEN pen = CreatePen(PS_SOLID, penWidth, border);
+    HGDIOBJ oldB = SelectObject(dc, brush);
+    HGDIOBJ oldP = SelectObject(dc, pen);
+    RoundRect(dc, swatch.left, swatch.top, swatch.right, swatch.bottom, U(9), U(9));
+    SelectObject(dc, oldP);
+    SelectObject(dc, oldB);
+    DeleteObject(brush);
+    DeleteObject(pen);
+  }
+
+  const bool resetHovered = g.appearanceHover == kAppearanceHoverReset;
+  const bool doneHovered = g.appearanceHover == kAppearanceHoverDone;
+  HBRUSH resetBrush = CreateSolidBrush(resetHovered ? LightenColor(g.bgColor, 0.10) : g.bgColor);
+  HPEN resetPen = CreatePen(PS_SOLID, std::max(1, U(1)), resetHovered ? kColorText : BorderColor());
+  HGDIOBJ oldB1 = SelectObject(dc, resetBrush);
+  HGDIOBJ oldP1 = SelectObject(dc, resetPen);
+  RoundRect(dc, g.appearanceResetButton.left, g.appearanceResetButton.top, g.appearanceResetButton.right,
+            g.appearanceResetButton.bottom, U(11), U(11));
+  SelectObject(dc, oldP1);
+  SelectObject(dc, oldB1);
+  DeleteObject(resetBrush);
+  DeleteObject(resetPen);
+  DrawTextBlock(dc, L"恢复默认", g.appearanceResetButton.left, g.appearanceResetButton.top,
+                g.appearanceResetButton.right - g.appearanceResetButton.left,
+                g.appearanceResetButton.bottom - g.appearanceResetButton.top, g.fixedButtonFont, kColorText,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+  HBRUSH doneBrush = CreateSolidBrush(doneHovered ? LightenColor(kDshGold, 0.18) : kDshGold);
+  HPEN donePen = CreatePen(PS_SOLID, std::max(1, U(1)), kDshGold);
+  HGDIOBJ oldB2 = SelectObject(dc, doneBrush);
+  HGDIOBJ oldP2 = SelectObject(dc, donePen);
+  RoundRect(dc, g.appearanceDoneButton.left, g.appearanceDoneButton.top, g.appearanceDoneButton.right,
+            g.appearanceDoneButton.bottom, U(11), U(11));
+  SelectObject(dc, oldP2);
+  SelectObject(dc, oldB2);
+  DeleteObject(doneBrush);
+  DeleteObject(donePen);
+  DrawTextBlock(dc, L"完成", g.appearanceDoneButton.left, g.appearanceDoneButton.top,
+                g.appearanceDoneButton.right - g.appearanceDoneButton.left,
+                g.appearanceDoneButton.bottom - g.appearanceDoneButton.top, g.fixedButtonFont, RGB(15, 23, 42),
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+  DrawTextBlock(dc, L"Esc 关闭；拖动时实时生效。", left, height - U(24), right - left, U(18), g.fixedSmallFont,
+                kColorMuted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+}
+
+void UpdateAppearanceSliderFromX(int slider, int x) {
+  if (slider == 0) {
+    const RECT& track = g.appearanceOpacityTrack;
+    const double fraction = std::max(0.0, std::min(1.0, static_cast<double>(x - track.left) /
+                                                                 static_cast<double>(std::max(1, static_cast<int>(track.right - track.left)))));
+    SetOpacityPercent(kMinOpacity + static_cast<int>(std::lround(fraction * (kMaxOpacity - kMinOpacity))));
+  } else if (slider == 1) {
+    const RECT& track = g.appearanceSizeTrack;
+    const double fraction = std::max(0.0, std::min(1.0, static_cast<double>(x - track.left) /
+                                                                 static_cast<double>(std::max(1, static_cast<int>(track.right - track.left)))));
+    SetSizePercent(kMinSizePercent + static_cast<int>(std::lround(fraction * (kMaxSizePercent - kMinSizePercent))));
+  }
+  if (g.appearanceDialog != nullptr) InvalidateRect(g.appearanceDialog, nullptr, FALSE);
+}
+
+void ResetAppearanceSettings() {
+  g.opacityPercent = kDefaultOpacity;
+  g.sizePercent = kDefaultSizePercent;
+  g.bgColor = kDefaultBgColor;
+  WriteDword(L"Opacity", static_cast<DWORD>(g.opacityPercent));
+  WriteDword(L"SizePercent", static_cast<DWORD>(g.sizePercent));
+  WriteDword(L"BgColor", static_cast<DWORD>(g.bgColor));
+  ApplyWidgetSize();
+  ApplyLayeredAppearance();
+  ApplyBackgroundAppearance();
+}
+
+LRESULT CALLBACK AppearanceWndProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+  switch (message) {
+    case WM_ERASEBKGND:
+      return 1;
+    case WM_PAINT: {
+      PAINTSTRUCT paint = {};
+      HDC dc = BeginPaint(window, &paint);
+      RECT rect = {};
+      GetClientRect(window, &rect);
+      const int width = rect.right - rect.left;
+      const int height = rect.bottom - rect.top;
+      if (EnsureBuffer(g.appearanceBack, window, width, height)) {
+        DrawAppearanceContent(g.appearanceBack.dc, width, height);
+        BitBlt(dc, 0, 0, width, height, g.appearanceBack.dc, 0, 0, SRCCOPY);
+      }
+      EndPaint(window, &paint);
+      return 0;
+    }
+    case WM_MOUSEMOVE: {
+      TRACKMOUSEEVENT tracking = {};
+      tracking.cbSize = sizeof(tracking);
+      tracking.dwFlags = TME_LEAVE;
+      tracking.hwndTrack = window;
+      TrackMouseEvent(&tracking);
+      const POINT point = {static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
+      if (g.appearanceDrag >= 0) {
+        UpdateAppearanceSliderFromX(g.appearanceDrag, point.x);
+        return 0;
+      }
+      int hovered = -1;
+      if (PtInRect(&g.appearanceOpacityTrack, point)) hovered = kAppearanceHoverOpacity;
+      else if (PtInRect(&g.appearanceSizeTrack, point)) hovered = kAppearanceHoverSize;
+      else {
+        for (int i = 0; i < kBgPaletteCount; ++i) {
+          if (PtInRect(&g.appearanceSwatches[i], point)) {
+            hovered = i;
+            break;
+          }
+        }
+      }
+      if (hovered == -1 && PtInRect(&g.appearanceCloseButton, point)) hovered = kAppearanceHoverClose;
+      else if (hovered == -1 && PtInRect(&g.appearanceResetButton, point)) hovered = kAppearanceHoverReset;
+      else if (hovered == -1 && PtInRect(&g.appearanceDoneButton, point)) hovered = kAppearanceHoverDone;
+      if (hovered != g.appearanceHover) {
+        g.appearanceHover = hovered;
+        InvalidateRect(window, nullptr, FALSE);
+      }
+      return 0;
+    }
+    case WM_LBUTTONDOWN: {
+      const POINT point = {static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
+      if (PtInRect(&g.appearanceOpacityTrack, point)) {
+        g.appearanceDrag = 0;
+        SetCapture(window);
+        UpdateAppearanceSliderFromX(0, point.x);
+      } else if (PtInRect(&g.appearanceSizeTrack, point)) {
+        g.appearanceDrag = 1;
+        SetCapture(window);
+        UpdateAppearanceSliderFromX(1, point.x);
+      } else {
+        bool handled = false;
+        for (int i = 0; i < kBgPaletteCount; ++i) {
+          if (PtInRect(&g.appearanceSwatches[i], point)) {
+            SetBackgroundColor(kBgPalette[i]);
+            handled = true;
+            break;
+          }
+        }
+        if (!handled && PtInRect(&g.appearanceResetButton, point)) {
+          ResetAppearanceSettings();
+        } else if (!handled && (PtInRect(&g.appearanceDoneButton, point) || PtInRect(&g.appearanceCloseButton, point))) {
+          DestroyWindow(window);
+          return 0;
+        }
+      }
+      return 0;
+    }
+    case WM_LBUTTONUP:
+      if (g.appearanceDrag >= 0) {
+        g.appearanceDrag = -1;
+        ReleaseCapture();
+      }
+      return 0;
+    case WM_CAPTURECHANGED:
+      g.appearanceDrag = -1;
+      return 0;
+    case WM_MOUSELEAVE:
+      if (g.appearanceHover != -1) {
+        g.appearanceHover = -1;
+        InvalidateRect(window, nullptr, FALSE);
+      }
+      return 0;
+    case WM_KEYDOWN:
+      if (wParam == VK_ESCAPE) {
+        DestroyWindow(window);
+        return 0;
+      }
+      break;
+    case WM_CLOSE:
+      DestroyWindow(window);
+      return 0;
+    case WM_DESTROY:
+      ReleaseBuffer(g.appearanceBack);
+      g.appearanceDialog = nullptr;
+      g.appearanceDrag = -1;
+      return 0;
+  }
+  return DefWindowProcW(window, message, wParam, lParam);
+}
+
+void PromptForAppearance() {
+  if (g.window == nullptr || g.appearancePromptActive) return;
+  if (!IsWindowVisible(g.window)) ShowWidget();
+  g.appearancePromptActive = true;
+  g.appearanceHover = -1;
+  g.appearanceDrag = -1;
+  const int width = U(kBaseAppearanceWidth);
+  const int height = U(kBaseAppearanceHeight);
+  int x = U(100);
+  int y = U(100);
+  RECT workArea = {};
+  if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0)) {
+    x = workArea.left + ((workArea.right - workArea.left) - width) / 2;
+    y = workArea.top + ((workArea.bottom - workArea.top) - height) / 2;
+  }
+  HWND dialog = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, kAppearanceClass, L"系统监视器 · 外观设置",
+                                WS_POPUP, x, y, width, height, g.window, nullptr, g.instance, nullptr);
+  if (dialog == nullptr) {
+    g.appearancePromptActive = false;
+    return;
+  }
+  g.appearanceDialog = dialog;
+  LayoutAppearanceControls(width, height);
+  ApplyRoundedRegion(dialog, width, height, U(20));
+  EnableWindow(g.window, FALSE);
+  ShowWindow(dialog, SW_SHOW);
+  SetForegroundWindow(dialog);
+  SetFocus(dialog);
+  MSG message = {};
+  while (g.appearanceDialog != nullptr && GetMessageW(&message, nullptr, 0, 0) > 0) {
+    if (message.message == WM_QUIT) {
+      PostQuitMessage(static_cast<int>(message.wParam));
+      break;
+    }
+    TranslateMessage(&message);
+    DispatchMessageW(&message);
+  }
+  if (g.appearanceDialog != nullptr) DestroyWindow(g.appearanceDialog);
+  if (g.window != nullptr) EnableWindow(g.window, TRUE);
+  g.appearancePromptActive = false;
+}
+
 void HideWidget() {
   if (g.window == nullptr) return;
   HideHover();
@@ -1905,6 +2537,17 @@ void ExecuteMenuCommand(UINT command) {
     case kMenuAuth:
       PromptForAuthorization();
       break;
+    case kMenuAppearance:
+      PromptForAppearance();
+      break;
+    case kMenuTokenDay:
+    case kMenuTokenMonth:
+    case kMenuTokenYear: {
+      g.tokenPeriod = command == kMenuTokenDay ? kTokenDay : command == kMenuTokenMonth ? kTokenMonth : kTokenYear;
+      WriteDword(L"TokenPeriod", static_cast<DWORD>(g.tokenPeriod));
+      if (g.hoverVisible) InvalidateRect(g.hover, nullptr, FALSE);
+      break;
+    }
     case kMenuExit:
       PostMessageW(g.window, WM_CLOSE, 0, 0);
       break;
@@ -1920,6 +2563,17 @@ void ShowContextMenu() {
               visible ? L"隐藏监视器  Ctrl+Alt+M" : L"显示监视器  Ctrl+Alt+M");
   AppendMenuW(menu, MF_STRING | (g.topmost ? MF_CHECKED : 0), kMenuTopmost, L"始终置顶");
   AppendMenuW(menu, MF_STRING | (g.autoStart ? MF_CHECKED : 0), kMenuAutoStart, L"开机自动启动");
+  AppendMenuW(menu, MF_STRING, kMenuAppearance, L"外观设置…");
+  HMENU tokenMenu = CreatePopupMenu();
+  if (tokenMenu != nullptr) {
+    AppendMenuW(tokenMenu, MF_STRING | (g.tokenPeriod == kTokenDay ? MF_CHECKED : 0), kMenuTokenDay,
+                L"按日（最近 30 天）");
+    AppendMenuW(tokenMenu, MF_STRING | (g.tokenPeriod == kTokenMonth ? MF_CHECKED : 0), kMenuTokenMonth,
+                L"按月（最近 12 个月）");
+    AppendMenuW(tokenMenu, MF_STRING | (g.tokenPeriod == kTokenYear ? MF_CHECKED : 0), kMenuTokenYear,
+                L"按年（最近 5 年）");
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(tokenMenu), L"Token 统计");
+  }
   AppendMenuW(menu, MF_STRING, kMenuAuth, L"CPU 温度授权…");
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(menu, MF_STRING, kMenuExit, L"退出");
@@ -2111,6 +2765,19 @@ LRESULT CALLBACK MainWndProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
       if (!IsWindowVisible(window)) ShowWidget();
       PromptForAuthorization();
       return 0;
+    case kAppearanceFromCommand:
+      if (!IsWindowVisible(window)) ShowWidget();
+      PromptForAppearance();
+      return 0;
+    case kTokenPeriodFromCommand: {
+      const int period = static_cast<int>(wParam);
+      if (period >= kTokenDay && period <= kTokenYear) {
+        g.tokenPeriod = period;
+        WriteDword(L"TokenPeriod", static_cast<DWORD>(period));
+        if (g.hoverVisible) InvalidateRect(g.hover, nullptr, FALSE);
+      }
+      return 0;
+    }
     case kTrayMessage:
       if (LOWORD(lParam) == WM_LBUTTONUP) {
         ToggleWidget();
@@ -2138,8 +2805,14 @@ LRESULT CALLBACK MainWndProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
       if (g.smallFont != nullptr) DeleteObject(g.smallFont);
       if (g.authTitleFont != nullptr) DeleteObject(g.authTitleFont);
       if (g.authButtonFont != nullptr) DeleteObject(g.authButtonFont);
+      if (g.fixedTitleFont != nullptr) DeleteObject(g.fixedTitleFont);
+      if (g.fixedBodyFont != nullptr) DeleteObject(g.fixedBodyFont);
+      if (g.fixedSmallFont != nullptr) DeleteObject(g.fixedSmallFont);
+      if (g.fixedValueFont != nullptr) DeleteObject(g.fixedValueFont);
+      if (g.fixedButtonFont != nullptr) DeleteObject(g.fixedButtonFont);
       g.labelFont = g.valueFont = g.titleFont = g.bodyFont = g.smallFont = nullptr;
       g.authTitleFont = g.authButtonFont = nullptr;
+      g.fixedTitleFont = g.fixedBodyFont = g.fixedSmallFont = g.fixedValueFont = g.fixedButtonFont = nullptr;
       PostQuitMessage(0);
       return 0;
   }
@@ -2208,6 +2881,15 @@ int DumpMetrics(const wchar_t* path) {
 }
 
 void CreateFonts() {
+  if (g.labelFont != nullptr) DeleteObject(g.labelFont);
+  if (g.valueFont != nullptr) DeleteObject(g.valueFont);
+  if (g.titleFont != nullptr) DeleteObject(g.titleFont);
+  if (g.bodyFont != nullptr) DeleteObject(g.bodyFont);
+  if (g.smallFont != nullptr) DeleteObject(g.smallFont);
+  if (g.authTitleFont != nullptr) DeleteObject(g.authTitleFont);
+  if (g.authButtonFont != nullptr) DeleteObject(g.authButtonFont);
+  g.labelFont = g.valueFont = g.titleFont = g.bodyFont = g.smallFont = nullptr;
+  g.authTitleFont = g.authButtonFont = nullptr;
   const wchar_t* face = L"Microsoft YaHei UI";
   g.labelFont = CreateWidgetFont(9, FW_NORMAL, face);
   g.valueFont = CreateWidgetFont(17, FW_BOLD, face);
@@ -2216,6 +2898,13 @@ void CreateFonts() {
   g.smallFont = CreateWidgetFont(8, FW_NORMAL, face);
   g.authTitleFont = CreateWidgetFont(15, FW_BOLD, face);
   g.authButtonFont = CreateWidgetFont(11, FW_SEMIBOLD, face);
+  if (g.fixedTitleFont == nullptr) {
+    g.fixedTitleFont = CreateFixedUIFont(15, FW_BOLD, face);
+    g.fixedBodyFont = CreateFixedUIFont(10, FW_NORMAL, face);
+    g.fixedSmallFont = CreateFixedUIFont(8, FW_NORMAL, face);
+    g.fixedValueFont = CreateFixedUIFont(12, FW_BOLD, face);
+    g.fixedButtonFont = CreateFixedUIFont(10, FW_SEMIBOLD, face);
+  }
 }
 
 }  // namespace
@@ -2229,6 +2918,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
     FreeLibrary(imm32);
   }
   bool forceAuthPrompt = false;
+  bool forceAppearancePrompt = false;
+  int startupTokenPeriod = -1;
   int argumentCount = 0;
   LPWSTR* arguments = CommandLineToArgvW(GetCommandLineW(), &argumentCount);
   if (arguments != nullptr) {
@@ -2243,6 +2934,21 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
         const bool running = FindWindowW(kMainClass, nullptr) != nullptr;
         LocalFree(arguments);
         return running ? 0 : 1;
+      }
+      const int requestedPeriod = argument == L"--token-day" ? kTokenDay
+          : argument == L"--token-month" ? kTokenMonth
+            : argument == L"--token-year" ? kTokenYear : -1;
+      if (argument == L"--appearance" || requestedPeriod >= 0) {
+        HWND existing = FindWindowW(kMainClass, nullptr);
+        if (existing != nullptr) {
+          if (argument == L"--appearance") PostMessageW(existing, kAppearanceFromCommand, 0, 0);
+          else PostMessageW(existing, kTokenPeriodFromCommand, static_cast<WPARAM>(requestedPeriod), 0);
+          LocalFree(arguments);
+          return 0;
+        }
+        if (argument == L"--appearance") forceAppearancePrompt = true;
+        else startupTokenPeriod = requestedPeriod;
+        continue;
       }
       const bool isControl = argument == L"--hide" || argument == L"--toggle" || argument == L"--quit" ||
                              argument == L"--auth" || argument == L"--show";
@@ -2289,6 +2995,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
   if (g.dpi <= 0) g.dpi = 96;
 
   LoadSettings();
+  if (startupTokenPeriod >= kTokenDay && startupTokenPeriod <= kTokenYear) {
+    g.tokenPeriod = startupTokenPeriod;
+    WriteDword(L"TokenPeriod", static_cast<DWORD>(g.tokenPeriod));
+  }
   ReadCpuInfo();
   CreateFonts();
 
@@ -2330,6 +3040,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
   authClass.lpszClassName = kAuthClass;
   if (RegisterClassW(&authClass) == 0) return 1;
 
+  WNDCLASSW appearanceClass = {};
+  appearanceClass.style = CS_DROPSHADOW;
+  appearanceClass.lpfnWndProc = AppearanceWndProc;
+  appearanceClass.hInstance = instance;
+  appearanceClass.hIcon = g.icon;
+  appearanceClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+  appearanceClass.lpszClassName = kAppearanceClass;
+  if (RegisterClassW(&appearanceClass) == 0) return 1;
+
   const int width = S(kBaseWidth);
   const int height = S(kBaseHeight);
   int x = 0;
@@ -2345,16 +3064,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
   }
   ClampWindowToMonitor(nullptr, &x, &y, width, height);
 
-  g.window = CreateWindowExW(WS_EX_TOOLWINDOW | (g.topmost ? WS_EX_TOPMOST : 0), kMainClass, L"系统监视器",
+  g.window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED | (g.topmost ? WS_EX_TOPMOST : 0), kMainClass, L"系统监视器",
                              WS_POPUP, x, y, width, height, nullptr, nullptr, instance, nullptr);
   if (g.window == nullptr) return 1;
   ApplyRoundedRegion(g.window, width, height, S(20));
 
   const int hoverWidth = S(kBaseHoverWidth);
   const int hoverHeight = S(kBaseHoverHeight);
-  g.hover = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, kHoverClass, L"", WS_POPUP, 0, 0,
+  g.hover = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED, kHoverClass, L"", WS_POPUP, 0, 0,
                             hoverWidth, hoverHeight, nullptr, nullptr, instance, nullptr);
   if (g.hover != nullptr) ApplyRoundedRegion(g.hover, hoverWidth, hoverHeight, S(18));
+  ApplyLayeredAppearance();
 
   RegisterHotKey(g.window, kHotkeyId, kHotkeyModifiers, kHotkeyVk);
   g.lastSensorRestartAttempt = NowUnixMs();
@@ -2368,6 +3088,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
   if (shouldPrompt) {
     g.forceAuthPrompt = false;
     PostMessageW(g.window, kAuthFromCommand, 0, 0);
+  } else if (forceAppearancePrompt) {
+    PostMessageW(g.window, kAppearanceFromCommand, 0, 0);
   }
 
   MSG message = {};

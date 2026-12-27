@@ -1,1 +1,1 @@
-2f0d8cb44aefac3118afc0f74428954e595e32f53c8645d40320d38b1d2a837d  dsh-sysmon-widget-2.2.0.tgz
+e8902fca9851c54c5e4af4221e8326f588b1e0c8110ad0e0a526ba9c1fa7492c  dsh-sysmon-widget-2.3.0.tgz

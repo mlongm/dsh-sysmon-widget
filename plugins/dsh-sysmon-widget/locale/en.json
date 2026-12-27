@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "System monitor floating widget",
-    "description": "Native Windows floating monitor for CPU/GPU temperature and usage, memory, instantaneous current-session token speed, and DeepSeek account balance. Hover for history or balance details; CPU temperature reading holds through gaps and recovers automatically.",
+    "description": "Native Windows floating monitor for CPU/GPU/memory, instantaneous token speed, and DeepSeek balance. Hover token speed for daily, monthly, or yearly consumption bars; adjust opacity, size, and background color from the context menu or /sysmon appearance.",
     "detail": "docs/DETAIL.md"
   }
 }

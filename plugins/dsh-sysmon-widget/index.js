@@ -8,7 +8,7 @@ export const name = 'sysmon-widget';
 const packageDir = dirname(fileURLToPath(import.meta.url));
 const bundledDir = join(packageDir, 'bin');
 const bundledFiles = ['SystemMonitorWidget.exe', 'SensorBridge.exe', 'LibreHardwareMonitorLib.dll'];
-const pluginVersion = '2.2.0';
+const pluginVersion = '2.3.0';
 
 function installDirectory() {
   const localAppData = process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local');
@@ -41,6 +41,42 @@ function formatWallets(wallets, positiveOnly = false) {
     .join('  ');
 }
 
+function pad2(value) {
+  return String(value).padStart(2, '0');
+}
+
+function usageBucketsFrom(usage) {
+  return {
+    uncachedInputTokens: Number(usage?.inputTokens) || 0,
+    outputTokens: Number(usage?.outputTokens) || 0,
+    cacheReadTokens: Number(usage?.cacheReadTokens) || 0,
+    cacheWriteTokens: Number(usage?.cacheWriteTokens) || 0,
+  };
+}
+
+function usageBucketsTotal(buckets) {
+  return buckets.uncachedInputTokens + buckets.outputTokens + buckets.cacheReadTokens + buckets.cacheWriteTokens;
+}
+
+function usageBucketsEqual(a, b) {
+  return a.uncachedInputTokens === b.uncachedInputTokens
+    && a.outputTokens === b.outputTokens
+    && a.cacheReadTokens === b.cacheReadTokens
+    && a.cacheWriteTokens === b.cacheWriteTokens;
+}
+
+function usageOfEvent(event) {
+  if (event?.type === 'assistant/message') return event.data?.usage;
+  if (event?.type !== 'assistant/attempt') return undefined;
+  const stream = event.data?.stream;
+  if (!Array.isArray(stream)) return undefined;
+  for (let i = stream.length - 1; i >= 0; i -= 1) {
+    const record = stream[i];
+    if (record?.type === 'chunk' && record.chunk?.type === 'usage') return record.chunk.usage;
+  }
+  return undefined;
+}
+
 function startDshStatsPublisher(ctx) {
   const target = metricsFile();
   const temporary = `${target}.tmp`;
@@ -50,6 +86,14 @@ function startDshStatsPublisher(ctx) {
   let balanceBusy = false;
   let balance = { state: 'loading', wallets: [], bonusWallets: [], updatedAt: 0 };
   const streams = new Map();
+  const historyDays = new Map();
+  const historyMonths = new Map();
+  const historyYears = new Map();
+  const historySessions = new Map();
+  let historyState = 'loading';
+  let historyScanInFlight = false;
+  let historyScanAgain = false;
+  let historyRefreshTimer = null;
 
   function onAssistantStream(payload) {
     const agent = payload && payload.agent;
@@ -63,6 +107,7 @@ function startDshStatsPublisher(ctx) {
     let state = streams.get(id);
     if (frame.type === 'end') {
       if (state && state.attemptId === frame.attemptId) state.active = false;
+      scheduleHistoryRefresh(1000);
       return;
     }
     if (frame.type !== 'chunk') return;
@@ -106,6 +151,157 @@ function startDshStatsPublisher(ctx) {
     const tokens = last.tokens - first.tokens;
     if (!Number.isFinite(tokens) || tokens <= 0) return 0;
     return tokens * 1000 / elapsedMs;
+  }
+
+  function addDailyConsumption(time, delta) {
+    if (!Number.isFinite(time) || !Number.isFinite(delta) || delta === 0) return;
+    const date = new Date(time);
+    const year = String(date.getFullYear());
+    const month = pad2(date.getMonth() + 1);
+    const dayKey = `${year}-${month}-${pad2(date.getDate())}`;
+    const monthKey = `${year}-${month}`;
+    const adjust = (map, key) => map.set(key, Math.max(0, (map.get(key) || 0) + delta));
+    adjust(historyDays, dayKey);
+    adjust(historyMonths, monthKey);
+    adjust(historyYears, year);
+  }
+
+  function processHistoryEvent(cache, event) {
+    if (!event) return;
+    if (event.type === 'llm/retry-started') {
+      const data = event.data || {};
+      if (cache.lastSlot && cache.lastSlot.turn === data.turn && cache.lastSlot.step === data.step) cache.lastSlot = null;
+      return;
+    }
+    if (event.type !== 'assistant/message' && event.type !== 'assistant/attempt') return;
+    const usage = usageOfEvent(event);
+    if (!usage) return;
+    const buckets = usageBucketsFrom(usage);
+    const data = event.data || {};
+    const previous = cache.lastSlot && cache.lastSlot.turn === data.turn && cache.lastSlot.step === data.step
+      ? cache.lastSlot.buckets
+      : null;
+    if (previous && usageBucketsEqual(previous, buckets)) return;
+    const delta = usageBucketsTotal(buckets) - (previous ? usageBucketsTotal(previous) : 0);
+    if (delta !== 0) addDailyConsumption(Number(event.time), delta);
+    cache.lastSlot = { turn: data.turn, step: data.step, buckets };
+  }
+
+  function ensureHistorySession(id, inherited) {
+    let cache = historySessions.get(id);
+    if (!cache) {
+      const start = Math.max(0, Number(inherited) || 0);
+      cache = { nextIndex: start, inherited: start, lastSlot: null, coldComplete: false };
+      historySessions.set(id, cache);
+    }
+    return cache;
+  }
+
+  function processHistoryEvents(cache, events) {
+    if (!Array.isArray(events) && !ArrayBuffer.isView(events) && typeof events?.length !== 'number') return;
+    for (const event of events) processHistoryEvent(cache, event);
+    cache.nextIndex += events.length;
+  }
+
+  async function scanTokenHistory() {
+    const query = typeof ctx.get === 'function' ? ctx.get('sessionQuery') : undefined;
+    const sessions = typeof ctx.get === 'function' ? ctx.get('sessions') : undefined;
+    if (!query || typeof query.listSessions !== 'function' || typeof query.observeSession !== 'function') {
+      historyState = 'unavailable';
+      return;
+    }
+    let records;
+    try {
+      records = await query.listSessions();
+    } catch {
+      if (historyDays.size === 0) historyState = 'error';
+      return;
+    }
+    if (disposed) return;
+    let failures = 0;
+    for (const record of records) {
+      if (disposed) return;
+      const id = record?.header?.id ?? record?.id;
+      if (id === undefined || id === null) continue;
+      const live = sessions && typeof sessions.get === 'function' ? sessions.get(id) : undefined;
+      try {
+        if (live) {
+          const cache = ensureHistorySession(id, live.inheritedEventCount);
+          if (cache.nextIndex < Number(live.seq) && typeof live.readEvents === 'function') {
+            const events = await live.readEvents(cache.nextIndex);
+            if (disposed) return;
+            processHistoryEvents(cache, events);
+          }
+          cache.coldComplete = true;
+          continue;
+        }
+        const cached = historySessions.get(id);
+        if (cached && cached.coldComplete) continue;
+        const lease = await query.observeSession(id, { projectionMode: 'none' });
+        try {
+          const inherited = Number(lease.inheritedEventCount) || 0;
+          const cache = ensureHistorySession(id, inherited);
+          if (cache.nextIndex < lease.events.length) {
+            processHistoryEvents(cache, lease.events.slice(cache.nextIndex));
+          }
+          cache.coldComplete = true;
+        } finally {
+          try { lease[Symbol.dispose]?.(); } catch { /* best effort */ }
+        }
+      } catch {
+        failures += 1;
+      }
+    }
+    if (disposed) return;
+    historyState = 'ready';
+    if (failures > 0) historyState = historyDays.size > 0 || historySessions.size > 0 ? 'partial' : 'error';
+  }
+
+  async function refreshTokenHistory() {
+    if (disposed) return;
+    if (historyScanInFlight) {
+      historyScanAgain = true;
+      return;
+    }
+    historyScanInFlight = true;
+    try {
+      do {
+        historyScanAgain = false;
+        await scanTokenHistory();
+      } while (historyScanAgain && !disposed);
+    } finally {
+      historyScanInFlight = false;
+      if (!disposed) publish();
+    }
+  }
+
+  function scheduleHistoryRefresh(delay = 800) {
+    if (disposed || historyRefreshTimer !== null) return;
+    historyRefreshTimer = setTimeout(() => {
+      historyRefreshTimer = null;
+      void refreshTokenHistory();
+    }, delay);
+    if (typeof historyRefreshTimer.unref === 'function') historyRefreshTimer.unref();
+  }
+
+  function tokenHistoryRows(now) {
+    const rows = [];
+    const dayBase = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    for (let offset = 29; offset >= 0; offset -= 1) {
+      const date = new Date(dayBase.getFullYear(), dayBase.getMonth(), dayBase.getDate() - offset);
+      const key = `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+      rows.push(`day=${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}\t${Math.round(historyDays.get(key) || 0)}`);
+    }
+    for (let offset = 11; offset >= 0; offset -= 1) {
+      const date = new Date(now.getFullYear(), now.getMonth() - offset, 1);
+      const key = `${date.getFullYear()}-${pad2(date.getMonth() + 1)}`;
+      rows.push(`month=${key}\t${Math.round(historyMonths.get(key) || 0)}`);
+    }
+    for (let offset = 4; offset >= 0; offset -= 1) {
+      const key = String(now.getFullYear() - offset);
+      rows.push(`year=${key}\t${Math.round(historyYears.get(key) || 0)}`);
+    }
+    return rows;
   }
 
   async function refreshBalance() {
@@ -152,13 +348,15 @@ function startDshStatsPublisher(ctx) {
       const normal = formatWallets(balance.wallets);
       const bonus = formatWallets(balance.bonusWallets, true);
       const lines = [
-        'DSHM2',
+        'DSHM3',
         `ts=${now}`,
         `throughput=${Number.isFinite(throughput) && throughput >= 0 ? throughput.toFixed(3) : '-1'}`,
         `balanceState=${balance.state}`,
         `balanceMain=${normal}`,
         `balanceBonus=${bonus}`,
         `balanceUpdated=${balance.updatedAt}`,
+        `historyState=${historyState}`,
+        ...tokenHistoryRows(new Date(now)),
       ];
       mkdirSync(installDirectory(), { recursive: true });
       writeFileSync(temporary, `${lines.join('\n')}\n`, 'utf8');
@@ -178,11 +376,19 @@ function startDshStatsPublisher(ctx) {
     publish();
   }, 500);
   if (typeof timer.unref === 'function') timer.unref();
+  const historyPoll = setInterval(() => void refreshTokenHistory(), 300_000);
+  if (typeof historyPoll.unref === 'function') historyPoll.unref();
   void refreshBalance();
+  void refreshTokenHistory();
   publish();
   return () => {
     disposed = true;
     clearInterval(timer);
+    clearInterval(historyPoll);
+    if (historyRefreshTimer !== null) {
+      clearTimeout(historyRefreshTimer);
+      historyRefreshTimer = null;
+    }
     if (typeof offStream === 'function') offStream();
     else if (offStream && typeof offStream.dispose === 'function') offStream.dispose();
     try { unlinkSync(temporary); } catch { /* best effort */ }
@@ -261,6 +467,10 @@ function helpText() {
     '/sysmon toggle         显示或隐藏',
     '/sysmon status         查看状态',
     '/sysmon auth           打开 CPU 温度授权三选一',
+    '/sysmon appearance     打开外观设置（透明度 / 大小 / 背景色）',
+    '/sysmon token day      切换 Token 消耗柱形图：日视图（最近 30 天）',
+    '/sysmon token month    切换 Token 消耗柱形图：月视图（最近 12 个月）',
+    '/sysmon token year     切换 Token 消耗柱形图：年视图（最近 5 年）',
     '/sysmon quit | exit    退出悬浮窗并停止传感器 helper',
   ].join('\n');
 }
@@ -295,6 +505,21 @@ function handleCommand(rawInput, execute) {
     launch(execute, '--auth');
     return { kind: 'success', text: '已打开 CPU 温度授权选择（临时授权 / 永久授权 / 拒绝）。' };
   }
+  if (action === 'appearance' || action === 'settings' || action === 'theme') {
+    launch(execute, '--appearance');
+    return { kind: 'success', text: '已打开外观设置（透明度 / 大小 / 背景色）；设置会即时生效并保存。' };
+  }
+  if (action === 'token' || action === 'chart' || action === 'usage') {
+    const raw = parts[1] ?? '';
+    const period = ['day', '日', '天', 'daily'].includes(raw) ? 'day'
+      : ['month', '月', 'monthly'].includes(raw) ? 'month'
+        : ['year', '年', 'yearly'].includes(raw) ? 'year' : '';
+    if (!period) return { kind: 'error', text: '请指定 Token 柱形图周期：/sysmon token day | month | year' };
+    if (!isRunning(execute)) launch(execute);
+    runControl(execute, `--token-${period}`);
+    const labels = { day: '按日（最近 30 天）', month: '按月（最近 12 个月）', year: '按年（最近 5 年）' };
+    return { kind: 'success', text: `Token 消耗柱形图已切换为：${labels[period]}。` };
+  }
   if (action === 'quit' || action === 'exit') {
     runControl(execute, '--quit');
     return { kind: 'success', text: '已请求系统监视器退出。' };
@@ -319,8 +544,8 @@ export function apply(ctx, config = {}) {
     if (!commands || typeof commands.register !== 'function') return;
     commandCtx.effect(() => commands.register({
       name: 'sysmon',
-      description: '系统监视器悬浮窗：显示、隐藏、状态与 CPU 温度授权',
-      input: { hint: 'show | hide | toggle | status | auth | quit' },
+      description: '系统监视器悬浮窗：显示、隐藏、外观设置、Token 消耗柱形图与 CPU 温度授权',
+      input: { hint: 'show | hide | toggle | status | auth | appearance | token day|month|year | quit' },
       handler: async (invocation) => handleCommand(invocation?.rawInput ?? '', executable),
     }));
   });

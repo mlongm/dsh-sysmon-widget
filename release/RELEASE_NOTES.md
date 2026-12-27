@@ -1,54 +1,60 @@
-# dsh-sysmon-widget v2.2.0
+# dsh-sysmon-widget v2.3.0
 
-本次更新修正了 Token/s 的显示口径，移除了 DSH 任务指标，并增强了 CPU 温度读取的稳定性。主窗口现在是 7 项指标。
+本次升级带来原生外观设置界面、右键 / 托盘菜单入口，以及按日 / 月 / 年展示的 Token 消耗柱形图；同时保留 v2.2.0 的瞬时 Token 速度和 CPU 温度稳定性修复。
 
-## Token/s 改为瞬时速度
+## 新增：外观设置
 
-- v2.1.0 显示的是会话累计解码平均 `decodeTokens ÷ decodeMs`，所以长时间停留在近似值，看起来不够实时。
-- v2.2.0 改为监听 DSH 的 `agent/assistant-stream`：实时累计正文 `text-delta`、推理 `reasoning-delta` 与工具调用 `tool-call-delta` 的字符增量，按 DSH tokenMeter 同款 `4 字符 ≈ 1 Token` 启发式换算，再取最近 2 秒窗口的每秒输出量。
-- Host 每 0.5 秒发布一次；主窗口与最近 60 秒悬停曲线每秒刷新。该数值在生成时明显起伏，生成结束或停顿后回到 `0.0`，不再显示会话累计平均。
-- 固定金色 `#FBBF24`，数字不渐变；悬停仍显示最近 60 秒吞吐曲线、当前 / 最低 / 平均 / 最高。
-- 这是从实际流式增量得到的瞬时估算，不是模型计费的精确 Token 数；多个会话同时输出时跟随最近产生增量的会话。
+- 右键悬停窗或托盘图标的菜单新增 **「外观设置…」**；DSH 命令新增 `/sysmon appearance`。
+- 原生自绘外观面板可调：
+  - **透明度**：`40%–100%`，每 5% 一档，实时预览；主悬浮窗与悬停卡片同时应用。
+  - **大小**：`70%–150%`，每 5% 一档；窗口、圆角、图标、字体、悬停卡片整体等比缩放，并自动适配屏幕工作区。
+  - **背景色**：深蓝（默认）、午夜黑、石墨灰、墨绿、暗紫、藏青、酒红、深棕共 8 种深色预设；悬停背景、边框、图表底色与温度计图标镂空同步变化。
+  - **恢复默认**：100% / 100% / 深蓝。
+- 所有设置立即生效并自动保存到 `HKCU\Software\SystemMonitorWidget` 的 `Opacity`、`SizePercent`、`BgColor`；授权对话框保持固定高对比度。
+- 实测：透明度 50% 时窗口 alpha 为 128；大小 80% 时窗口从 1092×108 缩放为 872×86；背景色切换后主窗口、悬停图表与设置面板同步更新，重启后保持。
 
-## 移除 DSH 任务
+## 新增：Token 消耗柱形图（日 / 月 / 年）
 
-- 主窗口删除紫色的 DSH 任务图标，布局由 8 项收窄为 7 项。
-- 插件删除后台任务轮询、进度汇总与数据桥任务字段；不再访问 `sessions.list()`、`jobs.list()` 或读取任务输出。
-- 悬停窗口不再有任务列表，保持固定高度。
+- 鼠标悬停 Token/s **不再显示最近 60 秒时间曲线**，改为显示历史总 Token 消耗量柱形图。
+- 统计口径：DSH 会话日志中 Provider 报告的 `inputTokens + cacheReadTokens + cacheWriteTokens + outputTokens`；按本机本地时间归入对应日期。
+- 三种视图：
+  - **按日**：最近 30 天，默认视图。
+  - **按月**：最近 12 个月。
+  - **按年**：最近 5 年。
+- 切换入口：右键 / 托盘菜单新增 **「Token 统计」** 子菜单（按日 / 按月 / 按年，当前项带勾选），或 DSH 命令 `/sysmon token day|month|year`；选择写入 `TokenPeriod` 并持久化。
+- 卡片顶部显示日 / 月 / 年金色页签、当前区间合计；柱子固定金色，无时间曲线。
+- Host 插件通过 `sessionQuery` 枚举全部持久会话，冷会话从 `inheritedEventCount` 之后解析；对 `assistant/message` / `assistant/attempt` 的 usage 按 turn / step 替换槽去重；活动会话增量读取。Fork / 子会话继承的父历史不重复计入。
+- 实测读取到 2026-12 月约 18.4 亿总 Token，最近五天柱形图和月 / 年聚合与桥接数据一致；运行中生成新步骤后，当日、当月、当年数值会增量增长。
+- 柱形图是 Provider 报告的 Token 消耗总量，不是平台账单金额；若重命名 / 删除旧会话，本次运行缓存保留已统计量，重启后仅统计仍存在的会话。
 
-## CPU 温度稳定性
+## 保留：瞬时 Token/s
 
-针对 CPU 温度有时有、有时显示 `--` 的问题，补充了三层容错：
+- 主窗口 Token/s 仍监听 `agent/assistant-stream` 的正文、推理和工具参数增量，按 2 秒滑动窗口估算瞬时速度，每 0.5 秒发布；生成停止后回到 `0.0`。
+- 固定金色 `#FBBF24`；瞬时速度估算与柱形图使用的 Provider 报告 Token 是两种不同口径。
 
-- helper 的单次读取异常不再直接结束进程，而是重建 LibreHardwareMonitor CPU 传感器实例后继续采样；短暂读不到有效值时沿用最近一次有效温度最多 15 秒。
-- 原生窗口把共享内存新鲜度期限由 5 秒放宽到 10 秒；采样缺失时继续显示最近有效温度最多 45 秒，单个或连续几个采样空窗不再造成 `--` 闪烁。
-- 永久授权下窗口每 8 秒检查一次；持续无有效温度时通过现有按需计划任务自动重启 helper。helper 连续 30 秒无法读取时会主动退出，等待计划任务重新初始化。
+## 保留：CPU 温度稳定性与其余指标
 
-实测模拟 helper 被停止 6 秒期间，窗口继续显示上次有效温度；停止结束后计划任务自动拉起新的 helper，并恢复实时温度更新。未授权或主动拒绝仍按原设计显示 `--`，不会绕过授权。
-
-## 其他指标
-
-- CPU 温度、CPU 占用率、内存占用率、显卡温度、显卡占用率保持连续绿 → 琥珀 → 暗红渐变。
-- DeepSeek 账户充值余额保持固定青色 `#22D3EE`，每 60 秒刷新；悬停显示赠送余额与登录状态。
-- 拖拽、托盘、`Ctrl+Alt+M`、右键菜单、`/sysmon` 命令、开机启动与临时 / 永久 / 拒绝三选一授权保持不变。
+- CPU 温度 helper 读取异常时重建传感器并沿用有效期；原生窗口保留最近有效温度最多 45 秒，永久授权下每 8 秒检查并按需重启 helper。
+- CPU / GPU / 内存五项继续使用连续绿 → 琥珀 → 暗红渐变；余额继续以固定青色每 60 秒刷新。
+- 主窗口仍为 7 项指标，v2.2.0 已移除 DSH 任务。
 
 ## 安装 / 升级
 
 ```powershell
 dsh plugin --profile desktop remove dsh-sysmon-widget
-dsh plugin --profile desktop add "https://github.com/mlongm/dsh-sysmon-widget/releases/download/v2.2.0/dsh-sysmon-widget-2.2.0.tgz"
+dsh plugin --profile desktop add "https://github.com/mlongm/dsh-sysmon-widget/releases/download/v2.3.0/dsh-sysmon-widget-2.3.0.tgz"
 ```
 
-也可以在 DSH 插件管理器中移除此插件后，再添加新的 `dsh-sysmon-widget-2.2.0.tgz`。插件首次加载会自动更新安装目录中的原生窗口、只读 helper 与 LibreHardwareMonitor 程序集。
+也可以在 DSH 插件管理器中移除旧版后添加新的 `dsh-sysmon-widget-2.3.0.tgz`。
 
 ## 校验
 
 ```text
-2f0d8cb44aefac3118afc0f74428954e595e32f53c8645d40320d38b1d2a837d  dsh-sysmon-widget-2.2.0.tgz
+e8902fca9851c54c5e4af4221e8326f588b1e0c8110ad0e0a526ba9c1fa7492c  dsh-sysmon-widget-2.3.0.tgz
 ```
 
 ## 许可
 
 - 本项目代码：MIT
-- LibreHardwareMonitorLib 0.9.3（随包）：MPL-2.0，未修改；来源与许可见 `THIRD_PARTY_NOTICES.md`
+- LibreHardwareMonitorLib 0.9.3（随包）：MPL-2.0，未修改
 - NVIDIA `nvml.dll`：运行时使用系统 NVIDIA 驱动，不随包分发

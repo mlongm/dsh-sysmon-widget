@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "系统监视器悬浮窗",
-    "description": "独立原生悬浮窗：显示 CPU/GPU 温度与占用、内存占用、当前会话瞬时 Token 速度与 DeepSeek 账户余额；悬停查看历史曲线或余额明细，CPU 温度支持断流保持与自动恢复。",
+    "description": "独立原生悬浮窗：显示 CPU/GPU/内存、瞬时 Token/s、DeepSeek 余额；悬停 Token 查看日/月/年消耗柱形图，右键菜单和 /sysmon appearance 可调透明度、大小与背景色。",
     "detail": "docs/DETAIL.md"
   }
 }
